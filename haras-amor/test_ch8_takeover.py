@@ -5,6 +5,7 @@ import termios
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from pymavlink.dialects.v20 import common as mav
 
@@ -125,6 +126,21 @@ class DeadPort:
 
 
 class UnpluggedTests(unittest.TestCase):
+    def test_usb_loss_clears_the_status_sent_to_the_camera_page(self):
+        camera = FakeCamera()
+        camera.vehicle({"armed": True, "control": "Pi"})
+        camera.radio(1900)
+        camera.attitude(0.1, 0.2)
+        with patch.object(ch8_takeover, "Takeover") as factory:
+            link = factory.return_value
+            link.pump.side_effect = OSError("USB disconnected")
+            with self.assertRaisesRegex(OSError, "USB disconnected"):
+                ch8_takeover.run("unused", camera=camera)
+            link.close.assert_called_once_with()
+        self.assertIsNone(camera.drone)
+        self.assertIsNone(camera.ch8)
+        self.assertEqual(camera.tilt, (None, None))
+
     def test_closing_after_the_fc_is_unplugged_does_not_crash(self):
         link = ch8_takeover.Takeover.__new__(ch8_takeover.Takeover)
         link.port, link.offering = DeadPort(), False

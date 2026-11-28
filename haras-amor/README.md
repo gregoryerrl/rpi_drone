@@ -96,15 +96,27 @@ Haras Amor runs PX4 1.15.4. For this Pi-only trial, its saved `COM_RC_IN_MODE` c
 
 The correction column estimates how to move from the measured tilt toward the selected angles. It uses fused attitude and body rates from the same MAVLink `ATTITUDE` sample, with damping proportional to angular rate. The display model has a natural frequency of 1/s, critical damping, and a combined angular-acceleration bound of 15°/s². PX4's native controller supplies the actual stabilization. [Display model](motor_preview/leveling.py) · [MAVLink attitude fields](https://mavlink.io/en/messages/common.html#ATTITUDE)
 
-For each connection, the preview reads the rotor count, positions and thrust axes from PX4. On Haras Amor, airframe 4001 reported the following logical motor positions as viewed from above with the nose forward. Physical wiring needs a separate identification check. [PX4 motor geometry](https://docs.px4.io/main/en/config/actuators#motor-geometry-multicopter)
+For each connection, the preview reads the rotor count, positions and thrust axes from PX4. The saved Haras Amor configuration gives the following logical motor positions as viewed from above with the nose forward. Physical wiring needs a separate identification check. [Saved PX4 settings](px4/haras-amor.params)
 
 | M1 | M2 | M3 | M4 |
 | --- | --- | --- | --- |
-| Front-right | Rear-left | Front-left | Rear-right |
+| Rear-left | Front-right | Rear-right | Front-left |
 
-At rest, a right-side drop calls for more lift on M1 and M4. A nose drop calls for more lift on M1 and M3. The panel shows each axis independently and suppresses motor hints smaller than 0.5°/s². It clears corrections when samples stop advancing for 350 ms, contain invalid values, or the frame leaves the upright hemisphere. Incomplete or unsupported rotor geometry hides the motor numbers.
+With this geometry, a right-side drop calls for more lift on M2 and M3. A nose drop calls for more lift on M2 and M4. The panel shows each axis independently and suppresses motor hints smaller than 0.5°/s². It clears corrections when samples stop advancing for 350 ms, contain invalid values, or the frame leaves the upright hemisphere. Incomplete or unsupported rotor geometry hides the motor numbers.
 
 The read-only JSON feed is at `/api/leveling`. Both views share the operator tab’s USB connection. The regression tests include a simulated jig recovering from an angular disturbance and a simulated FC with a different motor order.
+
+### Checking a saved log for vibration
+
+The log 357 checkpoint contains the 977 parameters recorded at the start of that run and the source ULog checksum. [Log 357 parameters](checkpoints/log-357/px4.params)
+
+From `haras-amor/`, compare the baseline with another saved ULog by passing both files to the offline check.
+
+```sh
+venv/bin/python check_vibration.py logs/log_357.ulg path/to/next.ulg
+```
+
+The default 30–40 Hz band covers the previously reported 34 Hz vibration. Use `--band LOW HIGH` to inspect a different band. For each gyro axis, the report counts armed FFT updates with at least one peak in the band and shows how many updates contained any valid peak. Determining a vibration's cause and amplitude requires other measurements. [PX4 gyro FFT message](https://github.com/PX4/PX4-Autopilot/blob/v1.15.4/msg/SensorGyroFft.msg)
 
 ### Other experiments
 

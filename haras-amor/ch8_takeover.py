@@ -469,7 +469,13 @@ def run(device=DEVICE, stop=None, say=say, camera=None, flight=False, max_tilt=M
             link.pump()
             link.step(time.monotonic())
     finally:
-        link.close()
+        try:
+            link.close()
+        finally:
+            if camera is not None:
+                camera.vehicle(None)
+                camera.radio(None)
+                camera.attitude(None, None)
 
 
 def main():
