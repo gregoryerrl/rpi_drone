@@ -1,0 +1,75 @@
+# Haras Amor: lock-follow and supporting changes
+
+Branch `pi-lock-follow`, compared with `main`. Paths are relative to `haras-amor/`.
+
+## What works
+
+- **CH8 lock-follow on the jig.** CH8 middle locks the object in the camera's centre box. CH8 high hands
+  the motors to the Pi in PX4 Offboard mode. The Pi then tilts the drone (roll and pitch) to keep the
+  object centred. CH8 low gives control back.
+- **Boot service.** The Pi starts the lock-follow and the camera preview at power-up, with no login or
+  SSH needed.
+- **PX4 motor layout and tuning.** These were corrected so PX4's roll, pitch and yaw act in the right
+  direction without oscillating.
+
+## Lock-follow (core)
+
+| File | Role |
+|---|---|
+| `ch8_takeover.py` | Hands control to the Pi in Offboard mode. Turns the camera's centring target into roll/pitch setpoints sent at 50 Hz. Stand setting: 20–50% thrust depending on the lean, a capped 0.15 s look-ahead, and a lean boost for the jig. Flight setting: height hold. Hands control back safely when a check fails, and reconnects when the FC's USB link drops. |
+| `follow_camera/camera.py` | Camera at 60 fps with a fixed 4 ms exposure. Looks up the drone's attitude at each frame's mid-exposure. Exact rotation geometry for tracking and for the centring lean. `FastLock` predicts fast objects, up to 2500 px/s, and searches the whole picture after a loss. |
+| `follow_camera/index.html` | Camera preview website, port 8004. |
+| `ch8-takeover.service` | Boot service: `ch8_takeover.py --max-tilt 90`. |
+
+## Calibration and diagnostics
+
+| File | Role |
+|---|---|
+| `calibrate_camera.py` | Measures the camera mount on the jig: how the picture shifts as the drone tilts. |
+| `check_layout.py` | Spins PX4's motor pairs to check its motor layout. It found front/back mirrored. |
+| `check_vibration.py` | Counts gyro vibration peaks in a PX4 log. |
+| `px4_log.py` | Downloads PX4 logs. Reports how closely and how late the drone followed the Pi's lean. |
+| `px4_params.py` | Saves, compares and restores all PX4 parameters. |
+
+## Flight controller (PX4 1.15.4)
+
+Full parameter set: `px4/haras-amor.params`. Settings changed on purpose:
+
+| Parameter | Value | Why |
+|---|---|---|
+| `RC_MAP_OFFB_SW` | 8 | CH8 is PX4's Offboard switch. |
+| `COM_FLTMODE1` | 8 | CH6 low selects Stabilized. |
+| `CA_ROTOR0-3_PX` / `_PY` | −1/+1/−1/+1 and −1/+1/+1/−1 | The motor layout was mirrored: left/right was fixed first, then front/back. It is now a standard quad X. |
+| `MC_YAWRATE_K` | 0.6 | Stopped a 34 Hz yaw buzz that saturated the motors. |
+| `MC_ROLLRATE_K`, `MC_PITCHRATE_K` | 0.8 | At 0.6 the drone reached only 42% of the Pi's roll and 25% of its pitch. At 1.0 roll and pitch oscillated at 19 Hz. |
+| `COM_DISARM_LAND` | −1 | PX4 no longer disarms by itself a few seconds after CH8 low. Disarm with CH5. |
+
+Restore points: `checkpoints/checkpoint-1/` (with instructions), and `checkpoints/log-357/` as the
+vibration baseline.
+
+## Supporting changes
+
+| File | Role |
+|---|---|
+| `ch8_bench.py` | Bench CH8 test: no 20 s cutoff, radio data at 20 Hz. |
+| `README.md` | Usage, and the PX4 settings with reasons. |
+| `requirements.txt`, `.gitignore` | `pyulog` for log analysis; downloaded logs kept out of git. |
+| `test_*.py` | Tests for the takeover, camera, calibration, layout and vibration checks, the parameter tool and the bench test. |
+
+Outside the repository, on the Pi:
+
+- `~/.config/autostart/drone-website.desktop` and `~/.local/bin/open-drone-website` open the preview
+  full screen at boot.
+- `~/.config/rpi_drone/haras-amor/camera-mount.json` holds the camera calibration.
+
+## Problems found and fixed
+
+1. **Roll and pitch reversed.** PX4's motor layout was mirrored. `check_layout.py` and PX4 logs showed
+   that commanded torque turned the drone the wrong way.
+2. **Yaw buzz at 34 Hz.** The yaw gain was too high and used most of the motor range.
+3. **Slow, short leaning.** Roll and pitch gains were too low, and the jig resists leaning. Fixed with
+   higher gains, a stand thrust that rises with the lean, and the lean boost.
+4. **Lock lost on fast moves.** Fixed with a short exposure, faster tracker prediction, and a
+   whole-picture search after a loss.
+5. **Hardware.** A loose FC USB cable and a loose camera ribbon each caused dropouts. The camera is
+   only detected while the Pi starts up.
