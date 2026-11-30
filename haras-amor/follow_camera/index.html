@@ -82,6 +82,8 @@
           <dt>Status</dt><dd id="camera">–</dd>
           <dt>Frame rate</dt><dd id="fps">–</dd>
           <dt>Frame age</dt><dd id="age">–</dd>
+          <dt>Tracking time</dt><dd id="proc">–</dd>
+          <dt>Result delay</dt><dd id="delay">–</dd>
           <dt>Resolution</dt><dd id="size">–</dd>
         </dl>
       </section>
@@ -139,6 +141,8 @@ function show(state) {
   el('camera').textContent = state.mode === 'Camera off' ? 'Off' : 'Live';
   el('fps').textContent = state.fps == null ? '–' : state.fps.toFixed(1) + ' fps';
   el('age').textContent = state.age_ms == null ? '–' : state.age_ms + ' ms';
+  el('proc').textContent = state.proc_ms == null ? '–' : state.proc_ms + ' ms per frame';
+  el('delay').textContent = state.delay_ms == null ? '–' : state.delay_ms + ' ms after exposure';
   el('size').textContent = state.size ? state.size.join(' × ') : '–';
   const d = state.drone;
   el('fc').textContent = d ? (d.armed ? 'Armed' : 'Disarmed') : 'No heartbeat';

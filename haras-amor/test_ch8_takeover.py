@@ -155,11 +155,11 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.lines = []
 
     async def start(self, camera=None, flight=False, max_tilt=ch8_takeover.MAX_TILT, thrust=ch8_takeover.THRUST,
-                    max_thrust=ch8_takeover.STAND_MAX_THRUST):
+                    max_thrust=ch8_takeover.STAND_MAX_THRUST, lean_boost=False):
         self.stop = threading.Event()
         self.task = asyncio.create_task(asyncio.to_thread(
             ch8_takeover.run, self.fc.path, self.stop, self.lines.append, camera, flight, max_tilt, thrust,
-            max_thrust))
+            max_thrust, lean_boost))
         self.addAsyncCleanup(self.finish)
         await self.until(lambda: any(line.startswith("Ready") for line in self.lines))
 
@@ -173,7 +173,7 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
 
     async def offering(self):
-        """Whether 20 Hz setpoints are still arriving after a short wait."""
+        """Whether setpoints are still arriving after a short wait."""
         await asyncio.sleep(0.2)
         return bool(self.fc.setpoints) and time.monotonic() - self.fc.setpoints[-1][0] < 0.15
 
@@ -372,7 +372,48 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.fc.switch_ch8(2000)
         await asyncio.sleep(0.6)
         roll, _, _ = self.setpoint_euler()
-        self.assertAlmostEqual(roll, 0.1 - ch8_takeover.FOLLOW_DAMPING * 0.1, places=4)
+        self.assertAlmostEqual(roll, 0.1 - ch8_takeover.STAND_LEAD * 0.1, places=4)
+
+    async def test_the_lean_boost_makes_up_what_the_jig_holds_back(self):
+        camera = FakeCamera()
+        await self.start(camera, max_tilt=math.radians(90), lean_boost=True)
+        await self.arm_and_offer()
+        camera.goal = (math.radians(10), 0.0)
+        self.fc.switch_ch8(2000)
+        await asyncio.sleep(0.5)
+        self.fc.roll = math.radians(5)  # the jig holds the drone at half the lean
+        await asyncio.sleep(1.0)
+        roll, _, _ = self.setpoint_euler()
+        self.assertGreater(math.degrees(roll), 12)  # it asks for more than the 10 degrees wanted
+        await asyncio.sleep(3.0)
+        roll, _, _ = self.setpoint_euler()
+        self.assertAlmostEqual(math.degrees(roll), 10 + 20, places=1)  # never more than MAX_BOOST extra
+        self.assertTrue(self.logged("+boost"))
+        camera.goal = None  # the lock is gone: the boost goes with it
+        await asyncio.sleep(0.5)
+        roll, _, _ = self.setpoint_euler()
+        self.assertAlmostEqual(roll, 0, places=4)
+
+    async def test_no_lean_boost_in_flight(self):
+        self.fc.mode, self.fc.landed = STABILIZED, mav.MAV_LANDED_STATE_IN_AIR
+        camera = FakeCamera()
+        await self.start(camera, flight=True, lean_boost=True)
+        await self.arm_and_offer()
+        camera.goal = (math.radians(8), 0.0)
+        self.fc.switch_ch8(2000)
+        await asyncio.sleep(2.0)
+        roll, _, _ = self.setpoint_euler()
+        self.assertAlmostEqual(math.degrees(roll), 8, places=1)
+
+    async def test_the_look_ahead_is_capped_for_a_fast_object(self):
+        camera = FakeCamera()
+        await self.start(camera, max_tilt=math.radians(90))
+        await self.arm_and_offer()
+        camera.goal, camera.rate = (0.3, 0.0), (5.0, 0.0)  # 290 deg/s: a hand swept past
+        self.fc.switch_ch8(2000)
+        await asyncio.sleep(0.6)
+        roll, _, _ = self.setpoint_euler()
+        self.assertAlmostEqual(roll, 0.3 + ch8_takeover.MAX_LEAD, places=4)
 
     async def test_flight_setting_offers_only_from_stabilized_in_the_air(self):
         await self.start(flight=True)

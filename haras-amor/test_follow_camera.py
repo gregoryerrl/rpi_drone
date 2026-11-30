@@ -10,7 +10,7 @@ from pathlib import Path
 import tempfile
 import threading
 
-from follow_camera.camera import (BOX, CENTER, DEFAULT_FOCAL as FOCAL, DEFAULT_MOUNT, FollowCamera, app,
+from follow_camera.camera import (BOX, CENTER, DEFAULT_FOCAL as FOCAL, DEFAULT_MOUNT, FastLock, FollowCamera, app,
                                   attitude_at, centring_attitude, load_mount, picture_offset, ray,
                                   rotation_shift)
 
@@ -159,6 +159,14 @@ class FollowCameraTests(unittest.TestCase):
         self.assertAlmostEqual(math.degrees(roll), 20, delta=1.0)
         self.assertAlmostEqual(pitch, 0, delta=0.02)
 
+    def test_a_lost_object_is_found_again_anywhere_in_the_picture(self):
+        self.lock()
+        self.scene.x += 220  # it jumps far outside the local search, as after a very fast move
+        self.until(lambda: self.mode() in ("Holding", "Lost", "Locked") and
+                   abs(((self.camera.offset() or (0, 0))[0]) - 220 / CENTER[0]) < 0.05, timeout=3)
+        self.assertEqual(self.mode(), "Locked")
+        self.assertIn("Camera: Locked", self.lines[-1])
+
     def test_an_uncertain_match_holds_the_last_target_until_the_object_is_lost(self):
         self.lock()
         for _ in range(10):  # 40 px right: a left-roll target
@@ -219,6 +227,25 @@ class FollowCameraTests(unittest.TestCase):
         self.assertEqual(info["ch8"], 1000)
         self.assertEqual(info["drone"], dict(armed=False, mode="Acro", control=None))
         self.assertLess(info["age_ms"], 1000)
+
+
+class FastLockTests(unittest.TestCase):
+    def test_prediction_keeps_up_with_a_fast_object(self):
+        texture = np.random.default_rng(3).integers(0, 256, (48, 48, 3), dtype=np.uint8)
+        lock, x = FastLock(), 200.0
+
+        def frame(x):
+            image = np.full((360, 640, 3), 90, np.uint8)
+            image[156:204, int(x) - 24:int(x) + 24] = texture
+            return image
+
+        self.assertTrue(lock.start(frame(x), np.zeros(2), np.array([x, 180.0]), 48, 0.0))
+        for i in range(1, 12):  # 25 px per 1/60 s frame: 1500 px/s
+            x += 25
+            lock.update(frame(x), np.zeros(2), np.array([200.0, 180.0]), i / 60)
+        self.assertIn(lock.state, ("Acquiring", "Following"))
+        self.assertAlmostEqual(lock.point[0], x, delta=3)
+        self.assertGreater(lock.velocity[0], 1000)  # the plain tracker stops at 400 px/s
 
 
 QUARTER_TURN = np.array([[0.0, 300.0], [-300.0, 0.0]])

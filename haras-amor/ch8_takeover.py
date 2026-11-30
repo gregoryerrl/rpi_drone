@@ -26,7 +26,8 @@ The follow camera (follow_camera/, website on port 8004) shows a box in the midd
 aircraft camera, which looks straight up with the drone's nose at the top of the picture.
 Moving CH8 from low to the middle locks the object in the box. During the handover the camera
 works out the roll and pitch that would put the locked object in the middle of the picture. The
-Pi aims there, plus FOLLOW_DAMPING times how fast that angle is changing, so a flying drone
+Pi aims there, plus a look-ahead (FOLLOW_DAMPING in flight, STAND_LEAD on the jig, at most MAX_LEAD)
+times how fast that angle is changing, so a flying drone
 settles under the object instead of swinging past it. The tilt changes at up to TILT_RATE, never
 passes the tilt limit (--max-tilt, MAX_TILT by default) combined, and eases back to level when
 nothing is locked. A larger limit lets the drone lean further to bring an object far from the
@@ -64,7 +65,7 @@ THRUST_CAP = 0.5           # most leaning force: every motor can go fully up or 
 FULL_THRUST_LEAN = math.radians(30)    # stand setting: the lean that takes the top thrust...
 FULL_THRUST_BEHIND = math.radians(15)  # ...or how far behind its lean the drone is
 THRUST_RATE = 1.0          # stand setting: fastest thrust change, per second (20% to 50% in 0.3 s)
-SETPOINT_PERIOD = 0.05     # 20 Hz; PX4 leaves Offboard if setpoints stop for COM_OF_LOSS_T
+SETPOINT_PERIOD = 0.02     # 50 Hz; PX4 leaves Offboard if setpoints stop for COM_OF_LOSS_T
 RADIO_TIMEOUT = 0.25       # same freshness window as ch8_bench.py
 HEARTBEAT_TIMEOUT = 1.6
 ALTITUDE_TIMEOUT = 1.0
@@ -81,7 +82,16 @@ FLIGHT_TILT_CAP_DEGREES = 45   # flight setting: past this the drone cannot hold
 FLIGHT_TILT_CAP = math.radians(FLIGHT_TILT_CAP_DEGREES)
 TILT_LIMIT = math.radians(30)  # measured roll or pitch at which the Pi withdraws...
 TILT_MARGIN = math.radians(15)  # ...or this much past the tilt limit, whichever is larger
-FOLLOW_DAMPING = 0.5           # s: extra tilt per rad/s of change in the object's angle
+FOLLOW_DAMPING = 0.5           # s: flight setting's extra tilt per rad/s of change in the object's angle
+STAND_LEAD = 0.15              # s: stand setting's look-ahead, about PX4's lean response time; on the
+                               # jig the drone only turns, so more lead only overshoots a fast object
+MAX_LEAD = math.radians(10)    # the look-ahead never adds more than this to the centring angle
+# Stand setting's lean boost: the jig resists leaning, so the drone stays short of the lean it is
+# asked for. The Pi measures that shortfall and slowly asks for more on top, only while the wanted
+# lean is changing slowly (a fast-moving lean is just the drone's normal lag).
+BOOST_RATE = 2.0               # 1/s: extra lean added per second per degree still missing
+MAX_BOOST = math.radians(20)   # the boost never adds more than this
+BOOST_STILL = math.radians(30)  # rad/s: the boost only builds while the wanted lean moves slower
 # Flight setting: height hold, as an upward acceleration turned into thrust around hover.
 G = 9.81
 HOLD_OMEGA, HOLD_ZETA = 1.0, 0.9   # rad/s and damping ratio of the height hold
@@ -128,7 +138,7 @@ class SetupError(Exception):
 
 class Takeover:
     def __init__(self, device=DEVICE, say=say, camera=None, flight=False, max_tilt=MAX_TILT,
-                 thrust=THRUST, max_thrust=STAND_MAX_THRUST):
+                 thrust=THRUST, max_thrust=STAND_MAX_THRUST, lean_boost=True):
         cap, cap_degrees = (FLIGHT_TILT_CAP, FLIGHT_TILT_CAP_DEGREES) if flight else (TILT_CAP, TILT_CAP_DEGREES)
         if not 0 < max_tilt <= cap:
             raise ValueError(f"the tilt limit must be above 0 and at most {cap_degrees} degrees"
@@ -137,6 +147,7 @@ class Takeover:
             raise ValueError(f"the stand thrust must be between 5% and {THRUST_CAP:.0%}, "
                              "with the base no higher than the top")
         self.stand_thrust, self.stand_max_thrust = thrust, max_thrust
+        self.lean_boost = lean_boost and not flight  # in flight nothing holds the drone back
         self.say, self.camera, self.flight = say, camera, flight
         self.max_tilt, self.tilt_limit = max_tilt, max(TILT_LIMIT, max_tilt + TILT_MARGIN)
         self.port = Serial(device, 57600, timeout=0.01, write_timeout=0.05, exclusive=True)
@@ -155,7 +166,8 @@ class Takeover:
         self.altitude = self.arm_altitude = self.outputs = None
         self.roll = self.pitch = self.yaw = self.held_yaw = None
         self.z = self.vz = self.px4_thrust = self.landed_state = None
-        self.tilt = (0.0, 0.0)    # roll and pitch the Pi asks for while it has the motors
+        self.tilt = (0.0, 0.0)    # roll and pitch the Pi wants the drone to reach while it has the motors
+        self.boost = (0.0, 0.0)   # stand setting: extra lean making up what the jig holds back
         self.hold_z = self.hover = None  # flight setting: height (PX4 z, down) and hover thrust
         self.thrust = thrust
         self.waiting = None       # why the Pi is not offering control, as last reported
@@ -307,7 +319,7 @@ class Takeover:
             # Follow the drone's heading until CH8 hands over, then hold that heading. While the
             # Pi has the motors it tilts toward the camera's locked object, or back to level.
             if self.ch8 <= SWITCH_ON:
-                self.held_yaw, self.tilt, self.hold_z = None, (0.0, 0.0), None
+                self.held_yaw, self.tilt, self.hold_z, self.boost = None, (0.0, 0.0), None, (0.0, 0.0)
             elif self.held_yaw is None:
                 self.held_yaw = self.yaw
                 if self.flight:  # start from your height and thrust: no jump at the handover
@@ -317,7 +329,7 @@ class Takeover:
             self.thrust = self.lift() if self.flight else self.stand_lift()
             yaw = self.yaw if self.held_yaw is None else self.held_yaw
             self.wire.set_attitude_target_send(int(now * 1000) & 0xFFFFFFFF, self.system, 1,
-                                               RATES_IGNORED, quaternion(*self.tilt, yaw),
+                                               RATES_IGNORED, quaternion(*self.command(), yaw),
                                                0, 0, 0, self.thrust)
         if self.camera is not None:  # after this step's decisions, so the website matches them
             self.camera.vehicle(self.vehicle(now))
@@ -327,6 +339,8 @@ class Takeover:
             if self.mode[0] == OFFBOARD:
                 who = "Pi at {:.0%} thrust, target roll {:+.1f}° pitch {:+.1f}°".format(
                     self.thrust, *map(math.degrees, self.tilt))
+                if any(self.boost):
+                    who += " (+boost {:+.1f}° {:+.1f}°)".format(*map(math.degrees, self.boost))
                 if self.hold_z is not None:
                     who += f", {self.z - self.hold_z:+.2f} m below the hold"
             tilt = ("" if self.roll is None else
@@ -390,15 +404,29 @@ class Takeover:
             goal = (0.0, 0.0)
         else:
             motion = self.camera.motion() or (0.0, 0.0)
-            goal = tuple(angle + FOLLOW_DAMPING * rate for angle, rate in zip(target, motion))
+            lead = FOLLOW_DAMPING if self.flight else STAND_LEAD
+            goal = tuple(angle + clamp(lead * rate, -MAX_LEAD, MAX_LEAD) for angle, rate in zip(target, motion))
         scale = min(1.0, self.max_tilt / max(math.hypot(*goal), 1e-9))
         step = TILT_RATE * SETPOINT_PERIOD
+        before = self.tilt
         self.tilt = tuple(now + max(-step, min(step, aim * scale - now))
                           for now, aim in zip(self.tilt, goal))
+        if not self.lean_boost or target is None or self.roll is None:
+            self.boost = (0.0, 0.0)  # nothing to follow: no correction to carry
+        elif math.hypot(*(a - b for a, b in zip(self.tilt, before))) < BOOST_STILL * SETPOINT_PERIOD:
+            short = (self.tilt[0] - self.roll, self.tilt[1] - self.pitch)
+            self.boost = tuple(clamp(b + BOOST_RATE * s * SETPOINT_PERIOD, -MAX_BOOST, MAX_BOOST)
+                               for b, s in zip(self.boost, short))
+
+    def command(self):
+        """The roll and pitch sent to PX4: the wanted lean plus the boost, within the tilt limit."""
+        wanted = tuple(t + b for t, b in zip(self.tilt, self.boost))
+        scale = min(1.0, self.max_tilt / max(math.hypot(*wanted), 1e-9))
+        return tuple(a * scale for a in wanted)
 
     def release(self, reason):
         self.offering = self.ch8_low_seen = False
-        self.held_yaw, self.tilt, self.hold_z = None, (0.0, 0.0), None
+        self.held_yaw, self.tilt, self.hold_z, self.boost = None, (0.0, 0.0), None, (0.0, 0.0)
         # PX4 enters Offboard on the CH8 edge, before its 1 Hz heartbeat can say so.
         offboard = (self.mode and self.mode[0] == OFFBOARD) or (self.ch8 or 0) > SWITCH_ON
         # CH6 in the middle selects your own flight mode, which PX4 has already applied.
@@ -460,9 +488,9 @@ class Takeover:
 
 
 def run(device=DEVICE, stop=None, say=say, camera=None, flight=False, max_tilt=MAX_TILT, thrust=THRUST,
-        max_thrust=STAND_MAX_THRUST):
+        max_thrust=STAND_MAX_THRUST, lean_boost=True):
     stop = stop or threading.Event()
-    link = Takeover(device, say, camera, flight, max_tilt, thrust, max_thrust)
+    link = Takeover(device, say, camera, flight, max_tilt, thrust, max_thrust, lean_boost)
     try:
         link.start()
         while not stop.is_set():
@@ -490,6 +518,8 @@ def main():
                         help="stand setting's top thrust, for leaning (default "
                              f"{STAND_MAX_THRUST * 100:g}%%, at most {THRUST_CAP * 100:g}%%); the stand must "
                              "hold the drone down. Equal to --thrust for a fixed thrust")
+    parser.add_argument("--no-lean-boost", action="store_true",
+                        help="stand setting: don't add extra lean to make up what the jig holds back")
     parser.add_argument("--flight", action="store_true",
                         help="hold height for real flight instead of the stand's fixed thrust")
     parser.add_argument("--no-camera", action="store_true", help="leave the camera free")
@@ -525,7 +555,7 @@ def main():
             started = time.monotonic()
             try:
                 run(stop=stop, camera=camera, flight=args.flight, max_tilt=math.radians(args.max_tilt),
-                    thrust=thrust, max_thrust=max_thrust)
+                    thrust=thrust, max_thrust=max_thrust, lean_boost=not args.no_lean_boost)
             except (SetupError, OSError, termios.error) as exc:
                 # Keep the camera running and retry, logging a repeated failure only once.
                 if str(exc) != problem or time.monotonic() - started > 30:

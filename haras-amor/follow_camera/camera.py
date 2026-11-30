@@ -27,6 +27,12 @@ from rc_camera.research import CENTER, MAX_GAP, SIZE, PixelLock
 HERE = Path(__file__).resolve().parent
 BOX = 64                     # centre box side in image pixels: the tracker's largest patch
 FRAME_RATE = 60              # the global-shutter sensor's top rate: least delay and motion blur
+EXPOSURE_US = 4000           # fixed short exposure (gain stays automatic): a fast object blurs a
+                             # quarter as much as at the full 16.6 ms; use 8333 under lights that flicker
+MAX_OBJECT_SPEED = 2500.0    # px/s the tracker may predict the object moving between frames
+RECOVER_S = 3.0              # s after losing the object that the whole picture is searched for it
+RECOVER_SCORE, RECOVER_MARGIN = 0.75, 0.12  # a match that clear, and that much better than any other
+TIMING_SMOOTHING = 0.05      # weight of each new frame in the processing and delay averages
 LOW, SWITCH_ON = 1250, 1750  # CH8 thresholds shared with ch8_takeover.py
 ATTITUDE_AGE = 0.25          # s; older roll and pitch count as unknown (treated as level)
 ATTITUDE_HISTORY = 1.0       # s of roll and pitch kept to look up the attitude at each frame
@@ -48,7 +54,7 @@ MESSAGES = {
     "Locked": "Locked. With the Pi in control, CH8 high tilts the drone to keep it in the middle.",
     "Following": "Following. While the Pi has the motors it tilts the drone to keep the object in the middle.",
     "Holding": "Match uncertain. The Pi holds its tilt until the object is found again.",
-    "Lost": "Object lost. Lower CH8, then move it to the middle to lock again.",
+    "Lost": "Object lost. Searching the whole picture for it; or lower CH8, then middle, to lock again.",
 }
 
 
@@ -57,7 +63,9 @@ def camera_frames(stop):
     from picamera2 import Picamera2
     with Picamera2() as camera:
         camera.configure(camera.create_video_configuration(
-            main={"size": SIZE, "format": "RGB888"}, controls={"FrameRate": FRAME_RATE},
+            main={"size": SIZE, "format": "RGB888"},
+            controls={"FrameRate": FRAME_RATE, "ExposureTimeMode": 1, "ExposureTime": EXPOSURE_US,
+                      "AnalogueGainMode": 0},
             buffer_count=3, queue=False))
         camera.start()
         while not stop.is_set():
@@ -147,6 +155,64 @@ def attitude_at(history, stamp):
     return tuple(nearest[1:]) if abs(stamp - nearest[0]) <= ATTITUDE_AGE else None
 
 
+class FastLock(PixelLock):
+    """The pinned tracker, predicting fast objects further. PixelLock caps the object's speed at
+    400 px/s when predicting where to search next; a quickly moved object outruns that."""
+
+    def update(self, frame, origin, aim, stamp):
+        if self.state == "Lost" and getattr(self, "confirmed", False):
+            return self._recover(frame, origin, stamp)
+        before, seen, velocity = self.point, getattr(self, "last_seen", None), getattr(self, "velocity", None)
+        result = super().update(frame, origin, aim, stamp)
+        if result is None and self.state in ("Holding", "Lost") and getattr(self, "confirmed", False):
+            return self._recover(frame, origin, stamp)
+        if before is not None and seen is not None and self.last_seen == stamp and stamp > seen:
+            moved = np.clip((self.point - before) / (stamp - seen), -MAX_OBJECT_SPEED, MAX_OBJECT_SPEED)
+            self.velocity = 0.55 * velocity + 0.45 * moved
+        return result
+
+    def _recover(self, frame, origin, stamp):
+        """Search the whole picture for the object after the local search missed it, and pick the
+        lock up again only on a clear, unique match. Returns the point, or None."""
+        if stamp - self.last_seen > RECOVER_S or stamp <= getattr(self, "recover_frame", -1.0):
+            return None
+        self.recover_frame = stamp
+        n = self.size
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        small = cv2.resize(gray, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        best = None
+        for template in (self.appearance, self.seed):
+            if template.std() < 3:
+                continue
+            scores = cv2.matchTemplate(small, cv2.resize(template, (n // 2, n // 2), interpolation=cv2.INTER_AREA),
+                                       cv2.TM_CCOEFF_NORMED)
+            _, score, _, (x, y) = cv2.minMaxLoc(scores)
+            if best is None or score > best[0]:
+                best = (score, x, y, scores)
+        if best is None:
+            return None
+        score, x, y, scores = best
+        others = scores.copy()
+        r = n // 2
+        others[max(0, y - r):y + r + 1, max(0, x - r):x + r + 1] = -1  # the peak's own neighbourhood
+        if score < RECOVER_SCORE or score - others.max(initial=-1.0) < RECOVER_MARGIN:
+            return None
+        # Refine at full resolution near the coarse peak.
+        x0, y0 = max(0, 2 * x - 8), max(0, 2 * y - 8)
+        window = gray[y0:y0 + n + 16, x0:x0 + n + 16]
+        if min(window.shape) < n:
+            return None
+        _, fine, _, (fx, fy) = cv2.minMaxLoc(cv2.matchTemplate(window, self.appearance, cv2.TM_CCOEFF_NORMED))
+        if fine < RECOVER_SCORE:
+            return None
+        self.point = np.asarray(origin, float) + (x0 + fx + n / 2, y0 + fy + n / 2)
+        self.velocity = np.zeros(2)
+        self.last_seen = self.last_frame = stamp
+        self.trusted_frames, self.state = 0, "Following"
+        self.message = "Found the object again."
+        return self.point
+
+
 class FollowCamera:
     def __init__(self, frames=camera_frames, say=print, mount=None):
         self.frames, self.say = frames, say
@@ -163,13 +229,14 @@ class FollowCamera:
         self.last_attitude = None  # (roll, pitch) when the previous frame was taken
         self.last_seen = None     # where the tracked object was in the previous picture
         self.switch = None        # CH8 position at the previous frame
-        self.tracker = PixelLock()
+        self.tracker = FastLock()
         self.notice = None
         self.view = self.cached = None  # (number, image, state, stamp) of the latest frame
         self.followed = None      # (offset, target, motion, stamp) of the locked object
         self.last_target = None   # (target, stamp) from the previous followed frame
         self.rate = (0.0, 0.0)
         self.stamps = deque(maxlen=FRAME_RATE)
+        self.proc_ms = self.delay_ms = 0.0  # smoothed per-frame processing time and result delay
         self.mode = "Unlocked"
         self.number = 0
         self.error = "Opening camera…"
@@ -260,7 +327,8 @@ class FollowCamera:
     def summary(self):
         state = self.state()
         offset = state["offset"]
-        return state["mode"] + ("" if offset is None else " {:+.2f},{:+.2f}".format(*offset))
+        timing = f" ({state['proc_ms']:.1f} ms, {state['delay_ms']} ms old)" if state.get("proc_ms") else ""
+        return state["mode"] + ("" if offset is None else " {:+.2f},{:+.2f}".format(*offset)) + timing
 
     def run(self):
         while not self.stop.is_set():
@@ -279,11 +347,12 @@ class FollowCamera:
 
     def unlock(self, notice):
         if self.tracker.state != "Manual":
-            self.tracker = PixelLock()
+            self.tracker = FastLock()
         self.notice = notice
         self.origin = np.zeros(2)  # only meaningful while locked
 
     def process(self, image, stamp, previous):
+        started = time.perf_counter()
         with self.guard:
             ch8, history = self.ch8, list(self.attitudes)
         attitude = attitude_at(history, stamp)  # when this frame was taken, not now
@@ -306,7 +375,7 @@ class FollowCamera:
             # CH8 has just left low: lock whatever is inside the centre box.
             if not self.tracker.start(image, origin, origin + CENTER, BOX, stamp):
                 self.notice = f"{self.tracker.message} Lower CH8 to try again."
-        elif self.tracker.state not in ("Manual", "Lost"):
+        elif self.tracker.state != "Manual":
             self.tracker.update(image, origin, origin + CENTER, stamp)
         self.switch = switch
         tracker = self.tracker
@@ -339,6 +408,11 @@ class FollowCamera:
                      point=seen.tolist() if shown else None, offset=offset and list(offset), box=BOX,
                      fps=round((len(self.stamps) - 1) / span, 1) if span > 0 else None,
                      size=list(SIZE))
+        # How long this frame took here, and how old its result is (from mid-exposure) when ready.
+        k = TIMING_SMOOTHING
+        self.proc_ms += k * ((time.perf_counter() - started) * 1000 - self.proc_ms)
+        self.delay_ms += k * ((time.monotonic() - stamp) * 1000 - self.delay_ms)
+        state.update(proc_ms=round(self.proc_ms, 1), delay_ms=round(self.delay_ms))
         with self.guard:
             self.number += 1
             self.error = None
