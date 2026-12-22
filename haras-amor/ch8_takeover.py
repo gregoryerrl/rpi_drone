@@ -1,7 +1,7 @@
 """CH8 handover from your manual control to the Pi on an armed PX4, with camera follow.
 
-Start this script, then arm with CH5 while CH6 and CH8 are low. You control the motors with
-the TX16S. While you stay armed with CH6 low, the Pi streams an Offboard setpoint. PX4 uses CH8
+Start this script, then arm with CH5 while CH8 is low and CH6 is low or middle. You control the motors with
+the TX16S. While you stay armed and leave CH6 there, the Pi streams an Offboard setpoint. PX4 uses CH8
 as its Offboard switch (RC_MAP_OFFB_SW=8), so CH8 high hands the motors to the Pi and CH8 low
 gives them straight back to you, even if the Pi hangs. CH6 still kills the motors.
 
@@ -36,7 +36,7 @@ practice caps nothing. The flight setting stops at FLIGHT_TILT_CAP, because past
 the height hold's 75% thrust ceiling can no longer carry a 50% hover. The camera's mount
 geometry lives in follow_camera/camera.py.
 
-The Pi withdraws its setpoint when CH5 drops, CH6 leaves low, the radio or attitude data
+The Pi withdraws its setpoint when CH5 drops, CH6 moves, the radio or attitude data
 stops, the drone tilts past 30 degrees, PX4 disarms, the stand setting sees more than 1.5 m of
 climb since arming, or you press Ctrl-C. If PX4 is in Offboard at that moment, the Pi asks it
 to return to your mode. After a withdrawal, CH8 must be low again before the Pi offers control.
@@ -136,6 +136,11 @@ class SetupError(Exception):
     """The flight controller is missing or not set up for the handover."""
 
 
+def switch_position(pulse):
+    """A three-position switch as "low", "middle" or "high"."""
+    return "low" if pulse <= LOW else "middle" if pulse <= SWITCH_ON else "high"
+
+
 class Takeover:
     def __init__(self, device=DEVICE, say=say, camera=None, flight=False, max_tilt=MAX_TILT,
                  thrust=THRUST, max_thrust=STAND_MAX_THRUST, lean_boost=True):
@@ -163,6 +168,7 @@ class Takeover:
         self.heartbeat_time = self.radio_time = self.altitude_time = self.attitude_time = -math.inf
         self.position_time = self.thrust_time = -math.inf
         self.ch5 = self.ch6 = self.ch8 = self.stamp = None
+        self.ch6_home = None      # CH6 position when the Pi began offering; moving it withdraws the Pi
         self.altitude = self.arm_altitude = self.outputs = None
         self.roll = self.pitch = self.yaw = self.held_yaw = None
         self.z = self.vz = self.px4_thrust = self.landed_state = None
@@ -256,8 +262,12 @@ class Takeover:
             return "radio data stopped"
         if self.ch5 < HIGH:
             return "CH5 low"
-        if self.ch6 > LOW:
-            return "CH6 raised"
+        if self.ch6 > SWITCH_ON:
+            return "CH6 raised"  # the kill switch
+        if self.offering and switch_position(self.ch6) != self.ch6_home:
+            return "CH6 moved"
+        if self.camera is not None and not getattr(self.camera, "calibrated", True):
+            return "camera mount not calibrated on this drone (run calibrate_by_hand.py)"
         if now - self.attitude_time > ATTITUDE_TIMEOUT:
             return "no attitude data"
         if max(abs(self.roll), abs(self.pitch)) > self.tilt_limit:
@@ -307,7 +317,7 @@ class Takeover:
             self.ch8_low_seen = True
         offer = problem is None and self.ch8_low_seen
         if offer and not self.offering:
-            self.offering = True
+            self.offering, self.ch6_home = True, switch_position(self.ch6)
             lift = ("level, holding this height" if self.flight else f"level, {self.stand_thrust:.0%} thrust"
                     + ("" if self.stand_max_thrust == self.stand_thrust
                        else f", up to {self.stand_max_thrust:.0%} to lean"))
@@ -429,8 +439,8 @@ class Takeover:
         self.held_yaw, self.tilt, self.hold_z, self.boost = None, (0.0, 0.0), None, (0.0, 0.0)
         # PX4 enters Offboard on the CH8 edge, before its 1 Hz heartbeat can say so.
         offboard = (self.mode and self.mode[0] == OFFBOARD) or (self.ch8 or 0) > SWITCH_ON
-        # CH6 in the middle selects your own flight mode, which PX4 has already applied.
-        mode_switch = self.ch6 is not None and LOW < self.ch6 <= SWITCH_ON
+        # Moving CH6 between low and middle selects your own flight mode, which PX4 has already applied.
+        mode_switch = self.ch6 is not None and switch_position(self.ch6) not in (self.ch6_home, "high")
         if offboard and self.manual_mode and not mode_switch:
             main, sub = self.manual_mode
             self.wire.command_long_send(self.system, 1, mav.MAV_CMD_DO_SET_MODE, 0,
@@ -470,7 +480,7 @@ class Takeover:
                    if self.stand_max_thrust == self.stand_thrust
                    else f"stand setting: {self.stand_thrust:.0%} to {self.stand_max_thrust:.0%} thrust as the lean needs")
         setting += f", tilt up to {math.degrees(self.max_tilt):g} degrees"
-        self.say(f"Ready ({setting}). Arm with CH5 while CH6 and CH8 are low. "
+        self.say(f"Ready ({setting}). Arm with CH5 while CH8 is low and CH6 is low or middle. "
                  "Ctrl-C hands control back and exits.")
 
     def close(self):

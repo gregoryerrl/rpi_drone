@@ -509,10 +509,38 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.fc.switch_ch8(2000)
         await asyncio.sleep(0.1)  # the Pi sees PX4 in Offboard
         self.fc.switch_ch6(1500)
-        await self.until(lambda: any("CH6 raised" in line for line in self.lines))
+        await self.until(lambda: any("CH6 moved" in line for line in self.lines))
         await asyncio.sleep(0.1)
         self.assertEqual(self.fc.mode_requests, [])
         self.assertEqual(self.fc.mode, STABILIZED)
+        self.assertFalse(await self.offering())
+
+    async def test_arming_with_ch6_in_the_middle_works_and_moving_it_withdraws(self):
+        self.fc.ch6, self.fc.mode = 1500, STABILIZED
+        await self.start()
+        await self.arm_and_offer()
+        self.fc.switch_ch8(2000)
+        self.assertTrue(await self.offering())
+        self.fc.ch6 = 1000
+        await self.until(lambda: self.logged("CH6 moved"))
+        self.assertFalse(await self.offering())
+
+    async def test_a_withdrawal_with_ch6_in_the_middle_still_returns_the_pilots_mode(self):
+        self.fc.ch6, self.fc.mode = 1500, STABILIZED
+        await self.start()
+        await self.arm_and_offer()
+        self.fc.switch_ch8(2000)
+        await asyncio.sleep(0.1)
+        self.fc.radio_live = False
+        await self.until(lambda: self.fc.mode_requests)
+        self.assertEqual(self.fc.mode_requests, [STABILIZED])
+
+    async def test_the_pi_never_takes_over_with_an_uncalibrated_camera(self):
+        camera = FakeCamera()
+        camera.calibrated = False
+        await self.start(camera)
+        self.fc.arm()
+        await self.until(lambda: self.logged("camera mount not calibrated"))
         self.assertFalse(await self.offering())
 
     async def test_radio_loss_withdraws_and_returns_px4_to_acro(self):

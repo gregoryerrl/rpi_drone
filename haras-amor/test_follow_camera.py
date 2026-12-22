@@ -1,6 +1,7 @@
 import json
 import time
 import unittest
+import unittest.mock
 
 import cv2
 import numpy as np
@@ -11,7 +12,7 @@ import tempfile
 import threading
 
 from follow_camera.camera import (BOX, CENTER, DEFAULT_FOCAL as FOCAL, DEFAULT_MOUNT, FastLock, FollowCamera, app,
-                                  attitude_at, centring_attitude, load_mount, picture_offset, ray,
+                                  attitude_at, centring_attitude, load_mount, next_exposure, picture_offset, ray,
                                   rotation_shift)
 
 
@@ -294,6 +295,28 @@ class MountTests(unittest.TestCase):
             np.testing.assert_allclose(load_mount(path), [[-410.0, 0.0], [3.0, -410.0]])
             path.write_text("not json")
             np.testing.assert_array_equal(load_mount(path), DEFAULT_MOUNT)
+
+
+class ExposureTests(unittest.TestCase):
+    def test_the_shutter_opens_in_the_dark_and_shortens_in_light(self):
+        exposure = 4000
+        for _ in range(20):
+            exposure = next_exposure(exposure, 15.7)
+        self.assertEqual(exposure, 16000)
+        self.assertEqual(next_exposure(8000, 8.0), 8000)  # comfortable gain: leave it
+        for _ in range(20):
+            exposure = next_exposure(exposure, 2.0)
+        self.assertEqual(exposure, 4000)
+
+
+class CalibratedTests(unittest.TestCase):
+    def test_only_a_measured_mount_counts_as_calibrated(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "camera-mount.json"
+            with unittest.mock.patch("follow_camera.camera.load_mount", lambda: load_mount(path)):
+                self.assertFalse(FollowCamera(say=lambda line: None).calibrated)
+                path.write_text(json.dumps({"roll": [-410.0, 3.0], "pitch": [3.0, 410.0]}))
+                self.assertTrue(FollowCamera(say=lambda line: None).calibrated)
 
 
 class CameraOffTests(unittest.TestCase):

@@ -1,5 +1,6 @@
 # CH8 lock-and-follow on the jig (see ch8_takeover.py), started at boot: the stand setting, with
-# 20% thrust rising to 50% while the drone has to lean, and no tilt cap. Holds the FC USB port and
+# 20% thrust rising to 30% while the drone has to lean, and at most 15 degrees of lean: a careful
+# start on the new frame (the old one ran --max-tilt 90 with up to 50%). Holds the FC USB port and
 # the camera; the camera website is on port 8004.
 # Install from haras-amor (needs lingering, so it starts at boot without a login:
 # sudo loginctl enable-linger "$USER"):
@@ -10,7 +11,7 @@ Description=Haras Amor CH8 lock-and-follow (jig, stand setting)
 
 [Service]
 WorkingDirectory=%h/rpi_drone/haras-amor
-ExecStart=%h/rpi_drone/haras-amor/venv/bin/python -u ch8_takeover.py --max-tilt 90
+ExecStart=%h/rpi_drone/haras-amor/venv/bin/python -u ch8_takeover.py --max-tilt 15 --max-thrust 30
 Restart=always
 RestartSec=5
 

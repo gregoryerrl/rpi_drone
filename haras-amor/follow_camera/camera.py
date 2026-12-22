@@ -27,8 +27,11 @@ from rc_camera.research import CENTER, MAX_GAP, SIZE, PixelLock
 HERE = Path(__file__).resolve().parent
 BOX = 64                     # centre box side in image pixels: the tracker's largest patch
 FRAME_RATE = 60              # the global-shutter sensor's top rate: least delay and motion blur
-EXPOSURE_US = 4000           # fixed short exposure (gain stays automatic): a fast object blurs a
-                             # quarter as much as at the full 16.6 ms; use 8333 under lights that flicker
+EXPOSURE_RANGE_US = (4000, 16000)  # the shutter stays short, so a fast object stays sharp, and only
+                             # opens longer once the sensor's gain can no longer make up for the dark
+GAIN_HIGH, GAIN_LOW = 12.0, 5.0  # open the shutter above this gain, shorten it below that one
+EXPOSURE_STEP = 1.25         # change per step, small enough for the automatic gain to hide
+EXPOSURE_EVERY = 15          # frames between steps, so the gain has settled
 MAX_OBJECT_SPEED = 2500.0    # px/s the tracker may predict the object moving between frames
 RECOVER_S = 3.0              # s after losing the object that the whole picture is searched for it
 RECOVER_SCORE, RECOVER_MARGIN = 0.75, 0.12  # a match that clear, and that much better than any other
@@ -58,16 +61,26 @@ MESSAGES = {
 }
 
 
+def next_exposure(exposure, gain):
+    """The next shutter time in microseconds for this gain: brighter in the dark, sharper in light."""
+    if gain > GAIN_HIGH:
+        exposure *= EXPOSURE_STEP
+    elif gain < GAIN_LOW:
+        exposure /= EXPOSURE_STEP
+    return int(min(max(exposure, EXPOSURE_RANGE_US[0]), EXPOSURE_RANGE_US[1]))
+
+
 def camera_frames(stop):
     """Aircraft camera frames, each with the monotonic time of the middle of its exposure."""
     from picamera2 import Picamera2
     with Picamera2() as camera:
         camera.configure(camera.create_video_configuration(
             main={"size": SIZE, "format": "RGB888"},
-            controls={"FrameRate": FRAME_RATE, "ExposureTimeMode": 1, "ExposureTime": EXPOSURE_US,
+            controls={"FrameRate": FRAME_RATE, "ExposureTimeMode": 1, "ExposureTime": EXPOSURE_RANGE_US[0],
                       "AnalogueGainMode": 0},
             buffer_count=3, queue=False))
         camera.start()
+        exposure, count = EXPOSURE_RANGE_US[0], 0
         while not stop.is_set():
             request = camera.wait(camera.capture_request(wait=False), timeout=2)
             try:
@@ -75,6 +88,12 @@ def camera_frames(stop):
                 metadata = request.get_metadata()
             finally:
                 request.release()
+            count += 1
+            if count % EXPOSURE_EVERY == 0:
+                wanted = next_exposure(exposure, metadata.get("AnalogueGain", GAIN_LOW))
+                if wanted != exposure:
+                    exposure = wanted
+                    camera.set_controls({"ExposureTime": exposure})
             # libcamera stamps the end of this global-shutter exposure (the start of the readout:
             # the delay to here does not grow with the exposure time) on CLOCK_BOOTTIME; the
             # attitude history and the radio checks use monotonic time.
@@ -218,10 +237,10 @@ class FollowCamera:
         self.frames, self.say = frames, say
         if mount is None:
             self.mount = load_mount()
-            measured = not np.array_equal(self.mount, DEFAULT_MOUNT)
-            say(f"Camera mount: {'measured, from ' + str(MOUNT_FILE) if measured else 'default estimate; run calibrate_camera.py'}")
+            measured = self.calibrated = not np.array_equal(self.mount, DEFAULT_MOUNT)
+            say(f"Camera mount: {'measured, from ' + str(MOUNT_FILE) if measured else 'not calibrated; run calibrate_by_hand.py'}")
         else:
-            self.mount = np.asarray(mount, float)
+            self.mount, self.calibrated = np.asarray(mount, float), True
         self.guard = Lock()
         self.ch8 = self.drone = None
         self.attitudes = deque()  # (monotonic time, roll, pitch) from the flight controller
