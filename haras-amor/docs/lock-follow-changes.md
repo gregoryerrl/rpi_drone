@@ -17,7 +17,8 @@ Branch `pi-lock-follow`, compared with `main`. Paths are relative to `haras-amor
 | File | Role |
 |---|---|
 | `ch8_takeover.py` | Hands control to the Pi in Offboard mode. Turns the camera's centring target into roll/pitch setpoints sent at 50 Hz. Stand setting: 20–50% thrust depending on the lean, a capped 0.15 s look-ahead, and a lean boost for the jig. Flight setting: height hold. Hands control back safely when a check fails, and reconnects when the FC's USB link drops. |
-| `follow_camera/camera.py` | Camera at 60 fps with a 4 ms shutter that opens up to 16 ms in the dark. Looks up the drone's attitude at each frame's mid-exposure. Exact rotation geometry for tracking and for the centring lean. `FastLock` predicts fast objects, up to 2500 px/s, and searches the whole picture after a loss. |
+| `follow_camera/camera.py` | Camera at 60 fps with a 4 ms shutter that opens up to 16 ms in the dark. Looks up the drone's attitude at each frame's mid-exposure. Exact rotation geometry for tracking and for the centring lean. |
+| `follow_camera/object_lock.py` | The tracker: optical flow on every frame, checked by a small neural network (`follow_camera/models/`, Apache 2.0) that pulls the lock back if it slips and finds a lost object again. |
 | `follow_camera/index.html` | Camera preview website, port 8004. |
 | `ch8-takeover.service` | Boot service: `ch8_takeover.py --max-tilt 90`. |
 

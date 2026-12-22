@@ -67,6 +67,8 @@ FULL_THRUST_BEHIND = math.radians(15)  # ...or how far behind its lean the drone
 THRUST_RATE = 1.0          # stand setting: fastest thrust change, per second (20% to 50% in 0.3 s)
 SETPOINT_PERIOD = 0.02     # 50 Hz; PX4 leaves Offboard if setpoints stop for COM_OF_LOSS_T
 RADIO_TIMEOUT = 0.25       # same freshness window as ch8_bench.py
+SWITCH_CONFIRM = 3         # radio messages in a row a switch must hold a new position to count: a corrupted
+                           # message can show every channel at a random value for an instant
 HEARTBEAT_TIMEOUT = 1.6
 ALTITUDE_TIMEOUT = 1.0
 ATTITUDE_TIMEOUT = 0.5
@@ -90,6 +92,7 @@ MAX_LEAD = math.radians(10)    # the look-ahead never adds more than this to the
 # asked for. The Pi measures that shortfall and slowly asks for more on top, only while the wanted
 # lean is changing slowly (a fast-moving lean is just the drone's normal lag).
 BOOST_RATE = 2.0               # 1/s: extra lean added per second per degree still missing
+BOOST_BLEED = 10.0             # 1/s: how fast the boost goes once the drone is past the lean it helped to reach
 MAX_BOOST = math.radians(20)   # the boost never adds more than this
 BOOST_STILL = math.radians(30)  # rad/s: the boost only builds while the wanted lean moves slower
 # Flight setting: height hold, as an upward acceleration turned into thrust around hover.
@@ -168,6 +171,7 @@ class Takeover:
         self.heartbeat_time = self.radio_time = self.altitude_time = self.attitude_time = -math.inf
         self.position_time = self.thrust_time = -math.inf
         self.ch5 = self.ch6 = self.ch8 = self.stamp = None
+        self.places, self.pending = None, (None, 0)  # confirmed switch positions; new ones and their count
         self.ch6_home = None      # CH6 position when the Pi began offering; moving it withdraws the Pi
         self.altitude = self.arm_altitude = self.outputs = None
         self.roll = self.pitch = self.yaw = self.held_yaw = None
@@ -245,6 +249,14 @@ class Takeover:
         advancing = self.stamp is None or 0 < (msg.time_boot_ms - self.stamp) % (1 << 32) < 1 << 31
         self.stamp = msg.time_boot_ms
         if msg.chancount >= 8 and msg.rssi != 0 and advancing and all(800 <= v <= 2200 for v in switches):
+            places = tuple(switch_position(v) for v in switches)
+            if places != self.places:
+                # Unconfirmed: keep the old switches, and let the radio go stale if it never settles.
+                self.pending = (places, self.pending[1] + 1 if places == self.pending[0] else 1)
+                if self.pending[1] < SWITCH_CONFIRM:
+                    return
+                self.places = places
+            self.pending = (None, 0)
             self.ch5, self.ch6, self.ch8 = switches
             self.radio_time = now
         else:
@@ -423,10 +435,13 @@ class Takeover:
                           for now, aim in zip(self.tilt, goal))
         if not self.lean_boost or target is None or self.roll is None:
             self.boost = (0.0, 0.0)  # nothing to follow: no correction to carry
-        elif math.hypot(*(a - b for a, b in zip(self.tilt, before))) < BOOST_STILL * SETPOINT_PERIOD:
-            short = (self.tilt[0] - self.roll, self.tilt[1] - self.pitch)
-            self.boost = tuple(clamp(b + BOOST_RATE * s * SETPOINT_PERIOD, -MAX_BOOST, MAX_BOOST)
-                               for b, s in zip(self.boost, short))
+            return
+        still = math.hypot(*(a - b for a, b in zip(self.tilt, before))) < BOOST_STILL * SETPOINT_PERIOD
+        short = (self.tilt[0] - self.roll, self.tilt[1] - self.pitch)
+        self.boost = tuple(
+            b * (1 - BOOST_BLEED * SETPOINT_PERIOD) if b * s < 0  # past the wanted lean: stop pushing
+            else clamp(b + BOOST_RATE * s * SETPOINT_PERIOD, -MAX_BOOST, MAX_BOOST) if still else b
+            for b, s in zip(self.boost, short))
 
     def command(self):
         """The roll and pitch sent to PX4: the wanted lean plus the boost, within the tilt limit."""
@@ -469,7 +484,7 @@ class Takeover:
                              "Set it to 8 so CH8 is PX4's Offboard switch.")
         # Fresh switch data for the 0.25 s radio checks, whatever rate another tool left, and the
         # attitude at 100 Hz so the camera can look it up at the moment each frame was taken.
-        for message, interval in ((mav.MAVLINK_MSG_ID_RC_CHANNELS, 50000),
+        for message, interval in ((mav.MAVLINK_MSG_ID_RC_CHANNELS, 20000),
                                   (mav.MAVLINK_MSG_ID_ATTITUDE, 10000)):
             self.wire.command_long_send(self.system, 1, mav.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
                                         message, interval, 0, 0, 0, 0, 0)

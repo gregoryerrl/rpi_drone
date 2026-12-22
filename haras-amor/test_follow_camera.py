@@ -11,7 +11,7 @@ from pathlib import Path
 import tempfile
 import threading
 
-from follow_camera.camera import (BOX, CENTER, DEFAULT_FOCAL as FOCAL, DEFAULT_MOUNT, FastLock, FollowCamera, app,
+from follow_camera.camera import (BOX, CENTER, DEFAULT_FOCAL as FOCAL, DEFAULT_MOUNT, FollowCamera, app,
                                   attitude_at, centring_attitude, load_mount, next_exposure, picture_offset, ray,
                                   rotation_shift)
 
@@ -228,25 +228,6 @@ class FollowCameraTests(unittest.TestCase):
         self.assertEqual(info["ch8"], 1000)
         self.assertEqual(info["drone"], dict(armed=False, mode="Acro", control=None))
         self.assertLess(info["age_ms"], 1000)
-
-
-class FastLockTests(unittest.TestCase):
-    def test_prediction_keeps_up_with_a_fast_object(self):
-        texture = np.random.default_rng(3).integers(0, 256, (48, 48, 3), dtype=np.uint8)
-        lock, x = FastLock(), 200.0
-
-        def frame(x):
-            image = np.full((360, 640, 3), 90, np.uint8)
-            image[156:204, int(x) - 24:int(x) + 24] = texture
-            return image
-
-        self.assertTrue(lock.start(frame(x), np.zeros(2), np.array([x, 180.0]), 48, 0.0))
-        for i in range(1, 12):  # 25 px per 1/60 s frame: 1500 px/s
-            x += 25
-            lock.update(frame(x), np.zeros(2), np.array([200.0, 180.0]), i / 60)
-        self.assertIn(lock.state, ("Acquiring", "Following"))
-        self.assertAlmostEqual(lock.point[0], x, delta=3)
-        self.assertGreater(lock.velocity[0], 1000)  # the plain tracker stops at 400 px/s
 
 
 QUARTER_TURN = np.array([[0.0, 300.0], [-300.0, 0.0]])

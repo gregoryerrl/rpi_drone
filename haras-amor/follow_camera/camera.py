@@ -1,7 +1,7 @@
 """Aircraft camera with a centre box for the CH8 handover in ch8_takeover.py.
 
 CH8 low leaves the camera unlocked. Moving CH8 from low to the middle locks the object inside
-the centre box with the pinned pixel-lock tracker. CH8 high keeps the lock, and while the Pi has
+the centre box with the tracker in object_lock.py. CH8 high keeps the lock, and while the Pi has
 the motors, ch8_takeover.py tilts the drone (roll and pitch) to keep the object in the middle.
 The camera keeps a short history of the drone's roll and pitch and looks up the attitude at the
 middle of each frame's exposure. The exact rotation geometry predicts where the drone's own
@@ -22,19 +22,17 @@ import time
 import cv2
 import numpy as np
 
-from rc_camera.research import CENTER, MAX_GAP, SIZE, PixelLock
+from follow_camera.object_lock import Checker, ObjectLock
+from rc_camera.research import CENTER, MAX_GAP, SIZE
 
 HERE = Path(__file__).resolve().parent
-BOX = 64                     # centre box side in image pixels: the tracker's largest patch
+BOX = 64                     # centre box side in image pixels
 FRAME_RATE = 60              # the global-shutter sensor's top rate: least delay and motion blur
 EXPOSURE_RANGE_US = (4000, 16000)  # the shutter stays short, so a fast object stays sharp, and only
                              # opens longer once the sensor's gain can no longer make up for the dark
 GAIN_HIGH, GAIN_LOW = 12.0, 5.0  # open the shutter above this gain, shorten it below that one
 EXPOSURE_STEP = 1.25         # change per step, small enough for the automatic gain to hide
 EXPOSURE_EVERY = 15          # frames between steps, so the gain has settled
-MAX_OBJECT_SPEED = 2500.0    # px/s the tracker may predict the object moving between frames
-RECOVER_S = 3.0              # s after losing the object that the whole picture is searched for it
-RECOVER_SCORE, RECOVER_MARGIN = 0.75, 0.12  # a match that clear, and that much better than any other
 TIMING_SMOOTHING = 0.05      # weight of each new frame in the processing and delay averages
 LOW, SWITCH_ON = 1250, 1750  # CH8 thresholds shared with ch8_takeover.py
 ATTITUDE_AGE = 0.25          # s; older roll and pitch count as unknown (treated as level)
@@ -174,64 +172,6 @@ def attitude_at(history, stamp):
     return tuple(nearest[1:]) if abs(stamp - nearest[0]) <= ATTITUDE_AGE else None
 
 
-class FastLock(PixelLock):
-    """The pinned tracker, predicting fast objects further. PixelLock caps the object's speed at
-    400 px/s when predicting where to search next; a quickly moved object outruns that."""
-
-    def update(self, frame, origin, aim, stamp):
-        if self.state == "Lost" and getattr(self, "confirmed", False):
-            return self._recover(frame, origin, stamp)
-        before, seen, velocity = self.point, getattr(self, "last_seen", None), getattr(self, "velocity", None)
-        result = super().update(frame, origin, aim, stamp)
-        if result is None and self.state in ("Holding", "Lost") and getattr(self, "confirmed", False):
-            return self._recover(frame, origin, stamp)
-        if before is not None and seen is not None and self.last_seen == stamp and stamp > seen:
-            moved = np.clip((self.point - before) / (stamp - seen), -MAX_OBJECT_SPEED, MAX_OBJECT_SPEED)
-            self.velocity = 0.55 * velocity + 0.45 * moved
-        return result
-
-    def _recover(self, frame, origin, stamp):
-        """Search the whole picture for the object after the local search missed it, and pick the
-        lock up again only on a clear, unique match. Returns the point, or None."""
-        if stamp - self.last_seen > RECOVER_S or stamp <= getattr(self, "recover_frame", -1.0):
-            return None
-        self.recover_frame = stamp
-        n = self.size
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        small = cv2.resize(gray, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-        best = None
-        for template in (self.appearance, self.seed):
-            if template.std() < 3:
-                continue
-            scores = cv2.matchTemplate(small, cv2.resize(template, (n // 2, n // 2), interpolation=cv2.INTER_AREA),
-                                       cv2.TM_CCOEFF_NORMED)
-            _, score, _, (x, y) = cv2.minMaxLoc(scores)
-            if best is None or score > best[0]:
-                best = (score, x, y, scores)
-        if best is None:
-            return None
-        score, x, y, scores = best
-        others = scores.copy()
-        r = n // 2
-        others[max(0, y - r):y + r + 1, max(0, x - r):x + r + 1] = -1  # the peak's own neighbourhood
-        if score < RECOVER_SCORE or score - others.max(initial=-1.0) < RECOVER_MARGIN:
-            return None
-        # Refine at full resolution near the coarse peak.
-        x0, y0 = max(0, 2 * x - 8), max(0, 2 * y - 8)
-        window = gray[y0:y0 + n + 16, x0:x0 + n + 16]
-        if min(window.shape) < n:
-            return None
-        _, fine, _, (fx, fy) = cv2.minMaxLoc(cv2.matchTemplate(window, self.appearance, cv2.TM_CCOEFF_NORMED))
-        if fine < RECOVER_SCORE:
-            return None
-        self.point = np.asarray(origin, float) + (x0 + fx + n / 2, y0 + fy + n / 2)
-        self.velocity = np.zeros(2)
-        self.last_seen = self.last_frame = stamp
-        self.trusted_frames, self.state = 0, "Following"
-        self.message = "Found the object again."
-        return self.point
-
-
 class FollowCamera:
     def __init__(self, frames=camera_frames, say=print, mount=None):
         self.frames, self.say = frames, say
@@ -248,7 +188,7 @@ class FollowCamera:
         self.last_attitude = None  # (roll, pitch) when the previous frame was taken
         self.last_seen = None     # where the tracked object was in the previous picture
         self.switch = None        # CH8 position at the previous frame
-        self.tracker = FastLock()
+        self.tracker = ObjectLock()
         self.notice = None
         self.view = self.cached = None  # (number, image, state, stamp) of the latest frame
         self.followed = None      # (offset, target, motion, stamp) of the locked object
@@ -268,6 +208,7 @@ class FollowCamera:
     def close(self):
         self.stop.set()
         self.worker.join(timeout=3)
+        Checker.settle()
 
     def radio(self, ch8):
         """The latest CH8 pulse, or None while the radio data is stale."""
@@ -352,6 +293,7 @@ class FollowCamera:
     def run(self):
         while not self.stop.is_set():
             try:
+                Checker.get()  # load the network before the first lock
                 previous = None
                 for image, stamp in self.frames(self.stop):
                     self.process(image, stamp, previous)
@@ -366,7 +308,7 @@ class FollowCamera:
 
     def unlock(self, notice):
         if self.tracker.state != "Manual":
-            self.tracker = FastLock()
+            self.tracker = ObjectLock()
         self.notice = notice
         self.origin = np.zeros(2)  # only meaningful while locked
 

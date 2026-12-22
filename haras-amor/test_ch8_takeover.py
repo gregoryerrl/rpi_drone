@@ -394,6 +394,19 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         roll, _, _ = self.setpoint_euler()
         self.assertAlmostEqual(roll, 0, places=4)
 
+    async def test_the_boost_goes_quickly_once_the_drone_leans_too_far(self):
+        camera = FakeCamera()
+        await self.start(camera, max_tilt=math.radians(90), lean_boost=True)
+        await self.arm_and_offer()
+        camera.goal = (math.radians(10), 0.0)
+        self.fc.switch_ch8(2000)
+        self.fc.roll = math.radians(5)
+        await asyncio.sleep(1.5)
+        self.assertGreater(math.degrees(self.setpoint_euler()[0]), 12)
+        self.fc.roll = math.radians(16)  # the jig gave way: past the 10 degrees wanted
+        await asyncio.sleep(0.5)
+        self.assertAlmostEqual(math.degrees(self.setpoint_euler()[0]), 10, delta=0.6)
+
     async def test_no_lean_boost_in_flight(self):
         self.fc.mode, self.fc.landed = STABILIZED, mav.MAV_LANDED_STATE_IN_AIR
         camera = FakeCamera()
@@ -542,6 +555,34 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.fc.arm()
         await self.until(lambda: self.logged("camera mount not calibrated"))
         self.assertFalse(await self.offering())
+
+    async def test_a_corrupted_radio_message_does_not_touch_the_lock_or_the_handover(self):
+        camera = FakeCamera()
+        await self.start(camera)
+        await self.arm_and_offer()
+        self.fc.switch_ch8(2000)
+        await self.until(lambda: camera.ch8 == 2000)
+        before, seen = len(self.lines), []
+        for _ in range(4):
+            good = self.fc.ch5, self.fc.ch6, self.fc.ch8
+            self.fc.ch5, self.fc.ch6, self.fc.ch8 = 880, 1900, 1097  # one message of garbage
+            sent = self.fc.stamp
+            await self.until(lambda: self.fc.stamp > sent)
+            self.fc.ch5, self.fc.ch6, self.fc.ch8 = good
+            await asyncio.sleep(0.12)
+            seen.append(camera.ch8)
+        self.assertEqual(seen, [2000] * 4)
+        self.assertFalse(any("control off" in line for line in self.lines[before:]))
+
+    async def test_a_radio_that_never_settles_counts_as_lost(self):
+        await self.start()
+        await self.arm_and_offer()
+        for k in range(12):
+            self.fc.ch8 = (1000, 1500, 2000)[k % 3]
+            self.fc.ch6 = (1500, 1000)[k % 2]
+            sent = self.fc.stamp
+            await self.until(lambda: self.fc.stamp > sent)
+        await self.until(lambda: self.logged("radio data stopped"))
 
     async def test_radio_loss_withdraws_and_returns_px4_to_acro(self):
         await self.start()
