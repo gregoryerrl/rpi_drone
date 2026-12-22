@@ -11,7 +11,7 @@ from pathlib import Path
 import tempfile
 import threading
 
-from follow_camera.camera import (BOX, CENTER, DEFAULT_FOCAL as FOCAL, DEFAULT_MOUNT, FollowCamera, app,
+from follow_camera.camera import (BOX, CENTER, DEFAULT_FOCAL as FOCAL, DEFAULT_MOUNT, LOCK_MAX_AGE, FollowCamera, app,
                                   attitude_at, centring_attitude, load_mount, next_exposure, picture_offset, ray,
                                   rotation_shift)
 
@@ -170,15 +170,21 @@ class FollowCameraTests(unittest.TestCase):
 
     def test_an_uncertain_match_holds_the_last_target_until_the_object_is_lost(self):
         self.lock()
+        self.switch(2000)
         for _ in range(10):  # 40 px right: a left-roll target
             self.scene.x += 4
             time.sleep(1 / 24)
         self.until(lambda: (self.camera.target() or (0, 0))[0] < -math.atan(30 / FOCAL))
+        # Let the object stop before hiding it. A moving track coasts briefly before Holding.
+        self.until(lambda: abs((self.camera.motion() or (math.inf,))[0]) < 0.02)
+        self.camera.attitude(0.0, 0.0)
+        self.until(lambda: self.camera.lock_error(0.0, 0.0) is not None)
         before = self.camera.target()
         self.scene.hidden = True
         self.until(lambda: self.mode() == "Holding")
         held = self.camera.target()
         self.assertIsNotNone(held)  # the Pi keeps its tilt instead of easing to level
+        self.assertIsNone(self.camera.lock_error(0.0, 0.0))  # but no extra thrust
         self.assertAlmostEqual(held[0], before[0], delta=0.01)
         self.assertEqual(self.camera.motion(), (0.0, 0.0))
         self.until(lambda: self.mode() == "Lost")
@@ -217,6 +223,7 @@ class FollowCameraTests(unittest.TestCase):
         self.until(lambda: self.camera.state()["fps"])  # the rate needs two frames
         client = app(self.camera).test_client()
         page = client.get("/")
+        self.addCleanup(page.close)
         self.assertEqual(page.status_code, 200)
         self.assertIn(b"<title>Haras Amor camera</title>", page.data)
         state = client.get("/api/state").get_json()
@@ -298,6 +305,39 @@ class CalibratedTests(unittest.TestCase):
                 self.assertFalse(FollowCamera(say=lambda line: None).calibrated)
                 path.write_text(json.dumps({"roll": [-410.0, 3.0], "pitch": [3.0, 410.0]}))
                 self.assertTrue(FollowCamera(say=lambda line: None).calibrated)
+
+
+class ThrustLockTests(unittest.TestCase):
+    def test_extra_thrust_needs_a_recent_confirmed_sighting_and_attitude(self):
+        camera = FollowCamera(mount=DEFAULT_MOUNT, say=lambda _: None)
+        camera.radio(2000)
+        tracker = camera.tracker = unittest.mock.Mock(state="Following", point=CENTER, sure=True, agreed=10.0)
+        image = np.zeros((360, 640, 3), np.uint8)
+        with unittest.mock.patch("follow_camera.camera.time.monotonic", return_value=10.0) as clock:
+            camera.process(image, 10.0, None)
+            self.assertIsNone(camera.lock_error(0, 0))  # no attitude at exposure
+            camera.attitude(0, 0, 10.0)
+            camera.process(image, 10.0, None)
+            self.assertAlmostEqual(camera.lock_error(0, 0), 0.0)
+            self.assertAlmostEqual(camera.lock_error(0.1, 0), 0.1)  # moved since exposure
+            tracker.point = CENTER + (40, 0)
+            camera.process(image, 10.0, None)
+            self.assertGreater(camera.lock_error(*camera.target()), math.radians(3))  # still outside centre
+            clock.return_value = 10.0 + LOCK_MAX_AGE + 0.01
+            self.assertIsNone(camera.lock_error(0, 0))
+            self.assertIsNotNone(camera.target())  # tilt has a longer timeout
+            clock.return_value = 10.0
+            tracker.agreed = 9.82  # network checks can be 180 ms old on the 24 fps test stream
+            camera.process(image, 10.0, None)
+            self.assertIsNotNone(camera.lock_error(0, 0))
+            tracker.agreed = 9.75  # fresh frame with an old neural match
+            camera.process(image, 10.0, None)
+            self.assertIsNone(camera.lock_error(0, 0))
+            tracker.agreed = 10.0
+            for tracker.state, tracker.sure in (("Following", False), ("Holding", True)):
+                camera.process(image, 10.0, None)
+                self.assertIsNotNone(camera.target())
+                self.assertIsNone(camera.lock_error(0, 0))
 
 
 class CameraOffTests(unittest.TestCase):

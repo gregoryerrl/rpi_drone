@@ -102,6 +102,11 @@ class FakeCamera:
     def target(self):
         return self.goal
 
+    def lock_error(self, roll, pitch):
+        if self.goal is None or self.ch8 is None or self.ch8 <= ch8_takeover.SWITCH_ON:
+            return None
+        return math.hypot(self.goal[0] - roll, self.goal[1] - pitch)
+
     def motion(self):
         return self.rate
 
@@ -155,11 +160,11 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.lines = []
 
     async def start(self, camera=None, flight=False, max_tilt=ch8_takeover.MAX_TILT, thrust=ch8_takeover.THRUST,
-                    max_thrust=ch8_takeover.STAND_MAX_THRUST, lean_boost=False):
+                    max_thrust=ch8_takeover.STAND_MAX_THRUST, lean_boost=False, centre_thrust=None):
         self.stop = threading.Event()
         self.task = asyncio.create_task(asyncio.to_thread(
             ch8_takeover.run, self.fc.path, self.stop, self.lines.append, camera, flight, max_tilt, thrust,
-            max_thrust, lean_boost))
+            max_thrust, lean_boost, centre_thrust))
         self.addAsyncCleanup(self.finish)
         await self.until(lambda: any(line.startswith("Ready") for line in self.lines))
 
@@ -302,6 +307,9 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
             ch8_takeover.Takeover(self.fc.path, thrust=0.6)
         with self.assertRaisesRegex(ValueError, "base no higher than the top"):
             ch8_takeover.Takeover(self.fc.path, thrust=0.3, max_thrust=0.25)
+        for options in (dict(centre_thrust=1.01), dict(centre_thrust=1.0, flight=True)):
+            with self.assertRaisesRegex(ValueError, "centre thrust"):
+                ch8_takeover.Takeover(self.fc.path, **options)
 
     async def test_stand_thrust_rises_while_the_drone_has_to_lean(self):
         camera = FakeCamera()
@@ -320,6 +328,43 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         camera.goal, self.fc.roll = None, 0.0  # the lock is gone: back to level and the base
         await asyncio.sleep(0.6)
         self.assertAlmostEqual(self.fc.setpoints[-1][3], 0.2, places=3)
+
+    async def test_it_pushes_while_the_object_is_centred_and_eases_off_when_it_moves(self):
+        camera = FakeCamera()
+        await self.start(camera, max_tilt=math.radians(30), centre_thrust=1.0)
+        await self.arm_and_offer()
+        camera.goal = (0.0, 0.0)
+        self.fc.ch8 = 2000  # PX4 has not accepted Offboard yet
+        await self.until(lambda: camera.ch8 == 2000)
+        def thrust():
+            return self.fc.setpoints[-1][3]
+
+        await asyncio.sleep(0.4)
+        self.assertAlmostEqual(thrust(), 0.2, places=3)
+        camera.goal = None
+        self.fc.switch_ch8(2000)
+        await self.until(lambda: camera.drone["control"] == "Pi")
+        self.assertAlmostEqual(thrust(), 0.2, places=3)  # nothing locked: only the base thrust
+        self.assertEqual((camera.drone["stand_max_thrust"], camera.drone["centre_thrust"]), (0.5, 1.0))
+        camera.goal = (0.0, 0.0)
+        await self.until(lambda: thrust() == 1.0, timeout=3)
+        ramp = [point[3] for point in self.fc.setpoints if point[3] >= 0.5]
+        self.assertAlmostEqual(ramp[0], 0.5, places=5)
+        for a, b in zip(ramp, ramp[1:]):
+            self.assertLessEqual(b - a, ch8_takeover.CENTRE_RISE * ch8_takeover.SETPOINT_PERIOD + 1e-6)
+        camera.goal = (math.radians(5), 0.0)  # even a small correction needs motor headroom
+        await self.until(lambda: thrust() == 0.5)
+        self.assertAlmostEqual(math.degrees(self.setpoint_euler()[0]), 5, places=3)
+        self.fc.roll = math.radians(5)  # centred again, even though the frame isn't level
+        await self.until(lambda: thrust() == 1.0)
+        camera.goal, self.fc.roll = None, 0.0
+        await self.until(lambda: thrust() < 0.201)
+        self.assertAlmostEqual(thrust(), 0.2, places=3)
+        camera.goal = (0.0, 0.0)
+        await self.until(lambda: thrust() > 0.75)
+        self.fc.switch_ch8(1000)
+        await self.until(lambda: camera.ch8 == 1000 and thrust() < 0.201)
+        self.assertAlmostEqual(thrust(), 0.2, places=3)
 
     async def test_thrust_changes_smoothly(self):
         camera = FakeCamera()

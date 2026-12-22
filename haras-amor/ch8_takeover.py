@@ -6,12 +6,12 @@ as its Offboard switch (RC_MAP_OFFB_SW=8), so CH8 high hands the motors to the P
 gives them straight back to you, even if the Pi hangs. CH6 still kills the motors.
 
 Two settings decide the thrust:
-  stand (default)   for the roll stand with the frame strapped down. 20% collective thrust
-                    (--thrust) with the locked object straight above, rising smoothly to 50%
-                    (--max-thrust, at most THRUST_CAP) the further the drone has to lean to
-                    centre it, or the further it still is from that lean. At 20% a motor can only
-                    swing between idle and 40%; near 50% PX4 has its most leaning force, and the
-                    drone pushes about its own weight against the stand.
+  stand (default)   for a restrained frame. Without a lock, collective thrust settles to
+                    20% (--thrust) at level. By default it rises with lean up to 50%
+                    (--max-thrust). The boot service adds --centre-thrust 100. With a
+                    confirmed lock it uses 50% for steering and ramps toward 100% within
+                    3 degrees of centre. PX4 mixes the four motor outputs for attitude
+                    control. The stand must restrain the aircraft at full thrust.
   flight (--flight) the Pi holds the height the drone had at the handover, starting from the
                     thrust you were flying with. It only offers control while you fly in
                     Stabilized or Altitude, PX4 reports the drone in the air and it is below
@@ -59,11 +59,14 @@ from pymavlink.dialects.v20 import common as mav
 from serial import Serial
 
 DEVICE = "/dev/serial/by-id/usb-MicoAir_MicoAir743v2_0-if00"
-THRUST = 0.2               # stand setting: base thrust, with the locked object straight above
+THRUST = 0.2               # stand setting: level thrust without a lock
 STAND_MAX_THRUST = 0.5     # stand setting: top thrust, for a big lean or a lean still to make
 THRUST_CAP = 0.5           # most leaning force: every motor can go fully up or down from here
 FULL_THRUST_LEAN = math.radians(30)    # stand setting: the lean that takes the top thrust...
 FULL_THRUST_BEHIND = math.radians(15)  # ...or how far behind its lean the drone is
+# The stand can request extra collective only within this angle of a confirmed lock.
+CENTRED = math.radians(3)
+CENTRE_RISE, CENTRE_FALL = 0.5, 3.0   # fastest change of thrust above the leaning range, per second
 THRUST_RATE = 1.0          # stand setting: fastest thrust change, per second (20% to 50% in 0.3 s)
 SETPOINT_PERIOD = 0.02     # 50 Hz; PX4 leaves Offboard if setpoints stop for COM_OF_LOSS_T
 RADIO_TIMEOUT = 0.25       # same freshness window as ch8_bench.py
@@ -149,7 +152,7 @@ def switch_position(pulse):
 
 class Takeover:
     def __init__(self, device=DEVICE, say=say, camera=None, flight=False, max_tilt=MAX_TILT,
-                 thrust=THRUST, max_thrust=STAND_MAX_THRUST, lean_boost=True):
+                 thrust=THRUST, max_thrust=STAND_MAX_THRUST, lean_boost=True, centre_thrust=None):
         cap, cap_degrees = (FLIGHT_TILT_CAP, FLIGHT_TILT_CAP_DEGREES) if flight else (TILT_CAP, TILT_CAP_DEGREES)
         if not 0 < max_tilt <= cap:
             raise ValueError(f"the tilt limit must be above 0 and at most {cap_degrees} degrees"
@@ -157,7 +160,9 @@ class Takeover:
         if not 0.05 <= thrust <= max_thrust <= THRUST_CAP:
             raise ValueError(f"the stand thrust must be between 5% and {THRUST_CAP:.0%}, "
                              "with the base no higher than the top")
-        self.stand_thrust, self.stand_max_thrust = thrust, max_thrust
+        if centre_thrust is not None and (flight or not thrust <= centre_thrust <= 1.0):
+            raise ValueError("the centre thrust is for the stand setting, from its base thrust to 100%")
+        self.stand_thrust, self.stand_max_thrust, self.centre_thrust = thrust, max_thrust, centre_thrust
         self.lean_boost = lean_boost and not flight  # in flight nothing holds the drone back
         self.say, self.camera, self.flight = say, camera, flight
         self.max_tilt, self.tilt_limit = max_tilt, max(TILT_LIMIT, max_tilt + TILT_MARGIN)
@@ -339,7 +344,8 @@ class Takeover:
             self.offering, self.ch6_home = True, switch_position(self.ch6)
             lift = ("level, holding this height" if self.flight else f"level, {self.stand_thrust:.0%} thrust"
                     + ("" if self.stand_max_thrust == self.stand_thrust
-                       else f", up to {self.stand_max_thrust:.0%} to lean"))
+                       else f", up to {self.stand_max_thrust:.0%} to lean")
+                    + ("" if self.centre_thrust is None else f", {self.centre_thrust:.0%} with the object centred"))
             self.say(f"Pi ready: CH8 high hands the motors to the Pi ({lift}), CH8 low gives them back.")
         elif self.offering and not offer:
             self.release(problem)
@@ -391,17 +397,28 @@ class Takeover:
         return clamp(self.hover * (1 + accel / G) / level, *THRUST_RANGE)
 
     def stand_lift(self):
-        """Stand setting: the base thrust until the handover. Then more, up to the top thrust, the
-        further the drone has to lean to centre the locked object, or the further it is still
-        behind that lean: at 20% thrust a motor can only swing between idle and 40%."""
+        """Use the lean-based range for recovery and the configured steering/centre pair on lock."""
         if self.held_yaw is None or self.roll is None:
             return self.stand_thrust
         lean = math.hypot(*self.tilt)
         behind = math.hypot(self.tilt[0] - self.roll, self.tilt[1] - self.pitch)
         need = min(1.0, max(lean / FULL_THRUST_LEAN, behind / FULL_THRUST_BEHIND))
         goal = self.stand_thrust + (self.stand_max_thrust - self.stand_thrust) * need
-        step = THRUST_RATE * SETPOINT_PERIOD
-        return self.thrust + max(-step, min(step, goal - self.thrust))
+        rise = fall = THRUST_RATE
+        # Don't preload high thrust while PX4 is still reporting the pilot's mode.
+        if self.centre_thrust is not None and self.camera is not None and self.mode[0] == OFFBOARD:
+            miss = self.camera.lock_error(self.roll, self.pitch)
+            if miss is not None:
+                # Leave PX4 room to speed up some motors and slow down others while steering.
+                goal = self.centre_thrust if miss <= CENTRED else self.stand_max_thrust
+        if self.thrust < self.stand_max_thrust:
+            goal = min(goal, self.stand_max_thrust)
+        elif goal > self.stand_max_thrust:
+            rise = CENTRE_RISE
+        if self.thrust > self.stand_max_thrust:
+            fall = CENTRE_FALL
+            goal = max(goal, self.stand_max_thrust)  # resume the normal rate below steering thrust
+        return self.thrust + clamp(goal - self.thrust, -fall * SETPOINT_PERIOD, rise * SETPOINT_PERIOD)
 
     def vehicle(self, now):
         """Drone status for the camera website, or None without a fresh PX4 heartbeat."""
@@ -411,7 +428,7 @@ class Takeover:
         status = dict(armed=bool(self.armed), mode=mode_name(self.mode), control=control,
                       roll=None, pitch=None, target=None, setting="flight" if self.flight else "stand",
                       max_tilt=round(math.degrees(self.max_tilt), 1), stand_thrust=self.stand_thrust,
-                      stand_max_thrust=self.stand_max_thrust,
+                      stand_max_thrust=self.stand_max_thrust, centre_thrust=self.centre_thrust,
                       height=None, thrust=None, below_hold=None,
                       pi="in control" if control == "Pi" else "ready" if self.offering else self.waiting)
         if now - self.attitude_time <= ATTITUDE_TIMEOUT:
@@ -497,10 +514,15 @@ class Takeover:
                                         message, interval, 0, 0, 0, 0, 0)
         if self.armed:
             self.say("PX4 is already armed. Disarm with CH5, then arm again to start a session.")
-        setting = ("flight setting: the Pi holds height" if self.flight
-                   else f"stand setting: fixed {self.stand_thrust:.0%} thrust"
-                   if self.stand_max_thrust == self.stand_thrust
-                   else f"stand setting: {self.stand_thrust:.0%} to {self.stand_max_thrust:.0%} thrust as the lean needs")
+        if self.flight:
+            setting = "flight setting: the Pi holds height"
+        elif self.centre_thrust is not None:
+            setting = (f"stand setting: {self.stand_max_thrust:.0%} steering, {self.centre_thrust:.0%} centred, "
+                       f"{self.stand_thrust:.0%} level without a lock")
+        elif self.stand_max_thrust == self.stand_thrust:
+            setting = f"stand setting: fixed {self.stand_thrust:.0%} thrust"
+        else:
+            setting = f"stand setting: {self.stand_thrust:.0%} to {self.stand_max_thrust:.0%} thrust as the lean needs"
         setting += f", tilt up to {math.degrees(self.max_tilt):g} degrees"
         self.say(f"Ready ({setting}). Arm with CH5 while CH8 is low and CH6 is low or middle. "
                  "Ctrl-C hands control back and exits.")
@@ -520,9 +542,9 @@ class Takeover:
 
 
 def run(device=DEVICE, stop=None, say=say, camera=None, flight=False, max_tilt=MAX_TILT, thrust=THRUST,
-        max_thrust=STAND_MAX_THRUST, lean_boost=True):
+        max_thrust=STAND_MAX_THRUST, lean_boost=True, centre_thrust=None):
     stop = stop or threading.Event()
-    link = Takeover(device, say, camera, flight, max_tilt, thrust, max_thrust, lean_boost)
+    link = Takeover(device, say, camera, flight, max_tilt, thrust, max_thrust, lean_boost, centre_thrust)
     try:
         link.start()
         while not stop.is_set():
@@ -545,11 +567,15 @@ def main():
                              f"%(default)g; at most {TILT_CAP_DEGREES}, which caps nothing, or "
                              f"{FLIGHT_TILT_CAP_DEGREES} with --flight)")
     parser.add_argument("--thrust", type=float, metavar="PERCENT",
-                        help=f"stand setting's base thrust, with the object straight above (default {THRUST * 100:g}%%)")
+                        help=f"stand setting's base thrust, level without a lock (default {THRUST * 100:g}%%)")
     parser.add_argument("--max-thrust", type=float, metavar="PERCENT",
                         help="stand setting's top thrust, for leaning (default "
                              f"{STAND_MAX_THRUST * 100:g}%%, at most {THRUST_CAP * 100:g}%%); the stand must "
                              "hold the drone down. Equal to --thrust for a fixed thrust")
+    parser.add_argument("--centre-thrust", type=float, metavar="PERCENT",
+                        help="stand only: ramp to this collective within 3 degrees of a confirmed lock, "
+                             "up to 100%%. Use --max-thrust while steering. Requires a stand rated "
+                             "for full thrust (default: use lean-based thrust only)")
     parser.add_argument("--no-lean-boost", action="store_true",
                         help="stand setting: don't add extra lean to make up what the jig holds back")
     parser.add_argument("--flight", action="store_true",
@@ -564,6 +590,9 @@ def main():
     if not 0.05 <= thrust <= max_thrust <= THRUST_CAP:
         parser.error(f"--thrust and --max-thrust must be between 5 and {THRUST_CAP * 100:g} percent, "
                      "with --thrust no higher than --max-thrust")
+    centre = None if args.centre_thrust is None else args.centre_thrust / 100
+    if centre is not None and (args.flight or not thrust <= centre <= 1.0):
+        parser.error("--centre-thrust is for the stand setting, from --thrust to 100 percent")
     cap = FLIGHT_TILT_CAP_DEGREES if args.flight else TILT_CAP_DEGREES
     if not 0 < args.max_tilt <= cap:
         parser.error(f"--max-tilt must be above 0 and at most {cap} degrees"
@@ -587,7 +616,8 @@ def main():
             started = time.monotonic()
             try:
                 run(stop=stop, camera=camera, flight=args.flight, max_tilt=math.radians(args.max_tilt),
-                    thrust=thrust, max_thrust=max_thrust, lean_boost=not args.no_lean_boost)
+                    thrust=thrust, max_thrust=max_thrust, lean_boost=not args.no_lean_boost,
+                    centre_thrust=centre)
             except (SetupError, OSError, termios.error) as exc:
                 # Keep the camera running and retry, logging a repeated failure only once.
                 if str(exc) != problem or time.monotonic() - started > 30:

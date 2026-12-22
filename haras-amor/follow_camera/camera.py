@@ -22,7 +22,7 @@ import time
 import cv2
 import numpy as np
 
-from follow_camera.object_lock import Checker, ObjectLock
+from follow_camera.object_lock import HOLD_S, Checker, ObjectLock
 from rc_camera.research import CENTER, MAX_GAP, SIZE
 
 HERE = Path(__file__).resolve().parent
@@ -37,6 +37,7 @@ TIMING_SMOOTHING = 0.05      # weight of each new frame in the processing and de
 LOW, SWITCH_ON = 1250, 1750  # CH8 thresholds shared with ch8_takeover.py
 ATTITUDE_AGE = 0.25          # s; older roll and pitch count as unknown (treated as level)
 ATTITUDE_HISTORY = 1.0       # s of roll and pitch kept to look up the attitude at each frame
+LOCK_MAX_AGE = 0.10          # s since the last camera frame to allow extra thrust on the stand
 # How the fixed camera's picture slides when the drone tilts: a 2x2 matrix whose columns are the
 # picture shift in pixels (x right, y down) per unit tan(roll) and per unit tan(pitch). For the
 # pinhole lens the same matrix places any direction above the camera in the picture (see ray).
@@ -192,6 +193,7 @@ class FollowCamera:
         self.notice = None
         self.view = self.cached = None  # (number, image, state, stamp) of the latest frame
         self.followed = None      # (offset, target, motion, stamp) of the locked object
+        self.confirmed_at = None  # last neural agreement for a visible, actively tracked object
         self.last_target = None   # (target, stamp) from the previous followed frame
         self.rate = (0.0, 0.0)
         self.stamps = deque(maxlen=FRAME_RATE)
@@ -253,6 +255,18 @@ class FollowCamera:
         """The (roll, pitch) in radians that would put the locked object in the centre, or None."""
         followed = self._fresh()
         return None if followed is None else followed[1]
+
+    def lock_error(self, roll, pitch):
+        """Angular error for stand thrust. A held or predicted target may guide tilt only."""
+        with self.guard:
+            now = time.monotonic()
+            if (self.followed is None or self.confirmed_at is None
+                    or now - self.followed[3] > LOCK_MAX_AGE or now - self.confirmed_at > HOLD_S):
+                return None
+            offset, target, _, _ = self.followed
+        # Require both the image and the latest attitude to agree that the object is centred.
+        seen = math.atan(math.hypot(*np.linalg.solve(self.mount, offset * CENTER)))
+        return max(seen, math.hypot(target[0] - roll, target[1] - pitch))
 
     def motion(self):
         """How fast that centring (roll, pitch) is changing, in rad/s, smoothed, or None."""
@@ -379,6 +393,8 @@ class FollowCamera:
             self.error = None
             self.view = (self.number, image, state, stamp)
             self.followed = (offset, target, motion, stamp) if followed else held
+            self.confirmed_at = (tracker.agreed if followed and switch == "high" and tracker.sure
+                                 and attitude is not None else None)
         self.announce(mode)
 
     def announce(self, mode):
