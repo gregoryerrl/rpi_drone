@@ -74,7 +74,10 @@ ALTITUDE_TIMEOUT = 1.0
 ATTITUDE_TIMEOUT = 0.5
 POSITION_TIMEOUT = 0.5     # PX4 height and climb rate
 THRUST_TIMEOUT = 0.5       # PX4's current thrust, read before a flight handover
-CLIMB_LIMIT = 1.5          # stand setting: metres of barometric climb since arming
+CLIMB_LIMIT = 1.5          # stand setting: metres of barometric climb since arming...
+PROP_WASH = 3.0            # ...plus this many metres per unit of thrust: the props' air makes the barometer
+                           # read high (1.1 m at 37% on the jig, with peaks to 1.7 m)
+WASH_FADE = 0.5            # thrust per second the allowance fades by once the thrust drops
 TILT_RATE = math.radians(180)  # fastest change of the Pi's roll and pitch setpoint, per second;
                                # close to PX4's own 220 deg/s roll rate, so it adds little delay
 MAX_TILT = math.radians(10)    # default largest combined roll and pitch the Pi asks for
@@ -176,6 +179,7 @@ class Takeover:
         self.altitude = self.arm_altitude = self.outputs = None
         self.roll = self.pitch = self.yaw = self.held_yaw = None
         self.z = self.vz = self.px4_thrust = self.landed_state = None
+        self.wash = 0.0           # recent thrust, for the barometer's error in the props' air
         self.tilt = (0.0, 0.0)    # roll and pitch the Pi wants the drone to reach while it has the motors
         self.boost = (0.0, 0.0)   # stand setting: extra lean making up what the jig holds back
         self.hold_z = self.hover = None  # flight setting: height (PX4 z, down) and hover thrust
@@ -213,6 +217,8 @@ class Takeover:
             self.z, self.vz, self.position_time = msg.z, msg.vz, now
         elif kind == "ATTITUDE_TARGET" and math.isfinite(msg.thrust):
             # Your thrust while you fly; the Pi's own setpoint once it has the motors.
+            faded = self.wash - WASH_FADE * min(1.0, max(0.0, now - self.thrust_time))
+            self.wash = max(faded, clamp(msg.thrust, 0.0, THRUST_CAP))
             self.px4_thrust, self.thrust_time = msg.thrust, now
         elif kind == "EXTENDED_SYS_STATE":
             self.landed_state = msg.landed_state
@@ -289,7 +295,8 @@ class Takeover:
         climb = self.altitude - self.arm_altitude
         if self.flight:
             return self.flight_problem(now, climb)
-        if climb > CLIMB_LIMIT:
+        wash = PROP_WASH * self.wash if now - self.thrust_time <= THRUST_TIMEOUT else 0.0
+        if climb > CLIMB_LIMIT + wash:
             self.session = False  # A climb ends a stand session until PX4 is armed again.
             return f"barometer shows {climb:.1f} m of climb since arming"
         return None

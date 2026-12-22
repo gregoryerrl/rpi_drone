@@ -602,12 +602,29 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: self.fc.mode_requests)
         self.assertEqual(self.fc.mode_requests, [ACRO])
 
+    async def test_the_climb_check_allows_for_the_props_air_at_high_thrust_only(self):
+        self.fc.thrust = 0.5
+        await self.start()
+        await self.arm_and_offer()
+        self.fc.altitude += 2.5  # a false climb, within 1.5 m + 1.5 m at 50% thrust
+        await asyncio.sleep(0.6)
+        self.assertFalse(self.logged("climb"))
+        self.fc.thrust = 0.0  # the same height with the motors idle is a real climb
+        await self.until(lambda: self.logged("climb"))
+
+    async def test_a_real_climb_ends_the_session_even_at_full_follow_thrust(self):
+        self.fc.thrust = 0.5
+        await self.start()
+        await self.arm_and_offer()
+        self.fc.altitude += 3.3
+        await self.until(lambda: self.logged("climb"))
+
     async def test_climb_ends_the_session_until_px4_is_armed_again(self):
         await self.start()
         await self.arm_and_offer()
-        self.fc.altitude += 2
+        self.fc.altitude += 3.3
         await self.until(lambda: any("climb" in line for line in self.lines))
-        self.fc.altitude -= 2
+        self.fc.altitude -= 3.3
         self.assertFalse(await self.offering())
         self.fc.arm(False)
         await asyncio.sleep(0.15)
