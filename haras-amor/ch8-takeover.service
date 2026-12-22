@@ -11,7 +11,7 @@ Description=Haras Amor CH8 lock-and-follow (jig, stand setting)
 
 [Service]
 WorkingDirectory=%h/rpi_drone/haras-amor
-ExecStart=%h/rpi_drone/haras-amor/venv/bin/python -u ch8_takeover.py --max-tilt 30 --max-thrust 40
+ExecStart=%h/rpi_drone/haras-amor/venv/bin/python -u ch8_takeover.py --max-tilt 30 --max-thrust 50
 Restart=always
 RestartSec=5
 
