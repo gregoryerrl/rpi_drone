@@ -96,8 +96,10 @@ FLIGHT_TILT_CAP = math.radians(FLIGHT_TILT_CAP_DEGREES)
 TILT_LIMIT = math.radians(30)  # measured roll or pitch at which the Pi withdraws...
 TILT_MARGIN = math.radians(15)  # ...or this much past the tilt limit, whichever is larger
 FOLLOW_DAMPING = 0.5           # s: flight setting's extra tilt per rad/s of change in the object's angle
-STAND_LEAD = 0.15              # s: stand setting's look-ahead, about PX4's lean response time; on the
-                               # jig the drone only turns, so more lead only overshoots a fast object
+# Stand setting's look-ahead for (roll, pitch), in seconds: how far the drone's lean trails the lean
+# it is asked for. In the 22 December jig follows on this frame the lean trailed the target by about
+# 0.15 s in roll and 0.25 s in pitch on top of the 0.15 s used then. Part of that is added here.
+STAND_LEAD = (0.22, 0.30)
 MAX_LEAD = math.radians(10)    # the look-ahead never adds more than this to the centring angle
 # Stand setting's lean boost: the jig resists leaning, so the drone stays short of the lean it is
 # asked for. The Pi measures that shortfall and slowly asks for more on top, only while the wanted
@@ -518,8 +520,9 @@ class Takeover:
             goal = (0.0, 0.0)
         else:
             target, motion = steering
-            lead = FOLLOW_DAMPING if self.flight else STAND_LEAD
-            goal = tuple(angle + clamp(lead * rate, -MAX_LEAD, MAX_LEAD) for angle, rate in zip(target, motion))
+            leads = (FOLLOW_DAMPING, FOLLOW_DAMPING) if self.flight else STAND_LEAD
+            goal = tuple(angle + clamp(lead * rate, -MAX_LEAD, MAX_LEAD)
+                         for angle, rate, lead in zip(target, motion, leads))
         scale = min(1.0, self.max_tilt / max(math.hypot(*goal), 1e-9))
         step = TILT_RATE * SETPOINT_PERIOD
         # On loss, start from the last command including boost. Clearing a large boost must

@@ -1,7 +1,7 @@
 # CH8 lock-and-follow on a secured stand. The frame must be restrained at full thrust.
 # With a confirmed lock, use 50% collective for steering and ramp to 100% when centred.
 # Without a lock, return to level and 20%. Tilt limit 30 degrees. Camera preview on port 8004.
-# One step of software zoom (2× total) for the tracker and preview. Use --zoom 1 for the wide view.
+# No software zoom: the tracker and preview use the full wide view. Add --zoom 2 for one step closer.
 # Install from haras-amor (needs lingering, so it starts at boot without a login:
 # sudo loginctl enable-linger "$USER"):
 #   ln -sf "$PWD/ch8-takeover.service" ~/.config/systemd/user/ch8-takeover.service
@@ -11,7 +11,7 @@ Description=Haras Amor CH8 lock-and-follow (jig, stand setting)
 
 [Service]
 WorkingDirectory=%h/rpi_drone/haras-amor
-ExecStart=%h/rpi_drone/haras-amor/venv/bin/python -u ch8_takeover.py --max-tilt 30 --max-thrust 50 --centre-thrust 100 --zoom 2
+ExecStart=%h/rpi_drone/haras-amor/venv/bin/python -u ch8_takeover.py --max-tilt 30 --max-thrust 50 --centre-thrust 100
 Restart=always
 RestartSec=5
 

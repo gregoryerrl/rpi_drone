@@ -537,7 +537,18 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.fc.switch_ch8(2000)
         await asyncio.sleep(0.6)
         roll, _, _ = self.setpoint_euler()
-        self.assertAlmostEqual(roll, 0.1 - ch8_takeover.STAND_LEAD * 0.1, places=4)
+        self.assertAlmostEqual(roll, 0.1 - ch8_takeover.STAND_LEAD[0] * 0.1, places=4)
+
+    async def test_stand_look_ahead_is_longer_in_pitch_where_the_lean_trails_more(self):
+        camera = FakeCamera()
+        await self.start(camera)
+        await self.arm_and_offer()
+        camera.goal, camera.rate = (0.05, 0.05), (0.1, 0.1)
+        self.fc.switch_ch8(2000)
+        await asyncio.sleep(0.6)
+        roll, pitch, _ = self.setpoint_euler()
+        self.assertAlmostEqual(roll, 0.05 + 0.22 * 0.1, places=4)
+        self.assertAlmostEqual(pitch, 0.05 + 0.30 * 0.1, places=4)
 
     async def test_the_lean_boost_makes_up_what_the_jig_holds_back(self):
         camera = FakeCamera()
