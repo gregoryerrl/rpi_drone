@@ -45,6 +45,11 @@ LOW, SWITCH_ON = 1250, 1750  # CH8 thresholds shared with ch8_takeover.py
 ATTITUDE_AGE = 0.25          # s; older roll and pitch count as unknown (treated as level)
 ATTITUDE_HISTORY = 1.0       # s of roll and pitch kept to look up the attitude at each frame
 LOCK_MAX_AGE = 0.10          # s since the last camera frame to allow extra thrust on the stand
+# With software zoom the tracker's picture is a window on a larger capture. While the locked object
+# stays within this share of the way from the optical centre to the window's edge, the window is
+# centred. Beyond it the window slides after the object, up to the edge of the capture, so a gust
+# that tilts the drone does not push the object out of the picture.
+WINDOW_INNER = 0.5
 # How the fixed camera's picture slides when the drone tilts: a 2x2 matrix whose columns are the
 # picture shift in pixels (x right, y down) per unit tan(roll) and per unit tan(pitch). For the
 # pinhole lens the same matrix places any direction above the camera in the picture (see ray).
@@ -87,8 +92,21 @@ def next_exposure(exposure, gain, clipped=False, minimum=EXPOSURE_RANGE_US[0]):
     return int(min(max(exposure, TRACKING_EXPOSURE_US), EXPOSURE_RANGE_US[1]))
 
 
-def camera_frames(stop, zoom=1):
-    """Return the centre of a 16:9 capture at the tracking resolution and its mid-exposure time."""
+def window_shift(offset, room, inner=WINDOW_INNER):
+    """How far, in whole pixels (x right, y down), to slide the tracking window from the middle
+    of the capture for an object at this offset from the optical centre. `room` is the furthest
+    the window can slide each way. Zero while the object is inside the inner part of a centred
+    window, or without an object."""
+    if offset is None:
+        return np.zeros(2, int)
+    offset, room = np.asarray(offset, float), np.asarray(room, float)
+    edge = inner * CENTER
+    return np.rint(np.clip(offset - np.clip(offset, -edge, edge), -room, room)).astype(int)
+
+
+def camera_frames(stop, zoom=1, window=None):
+    """Return a window of a 16:9 capture at the tracking resolution and its mid-exposure time.
+    The window is the centre, moved by the (x, y) pixels `window()` returns for each frame."""
     from picamera2 import MappedArray, Picamera2
     width, height = SIZE
     capture = (width * zoom, height * zoom)
@@ -113,7 +131,9 @@ def camera_frames(stop, zoom=1):
                 with MappedArray(request, "main", write=False) as frame:
                     if frame.array.shape[:2] != capture[::-1]:
                         raise RuntimeError(f"Expected a {capture[0]}×{capture[1]} camera frame")
-                    image = frame.array[top:top + height, left:left + width].copy()
+                    dx, dy = (0, 0) if window is None else window()
+                    x, y = min(max(left + dx, 0), 2 * left), min(max(top + dy, 0), 2 * top)
+                    image = frame.array[y:y + height, x:x + width].copy()
                 metadata = request.get_metadata()
             finally:
                 request.release()
@@ -213,7 +233,11 @@ class FollowCamera:
         if zoom not in (1, 2):
             raise ValueError("Camera zoom must be 1 or 2")
         self.zoom = int(zoom)
-        self.frames = partial(camera_frames, zoom=self.zoom) if frames is None else frames
+        self.frames = (partial(camera_frames, zoom=self.zoom, window=self._window)
+                       if frames is None else frames)
+        # The tracking window on the capture: where the next frame is cut, and where this one was.
+        self.room = np.array(SIZE) * (self.zoom - 1) // 2
+        self.next_shift = self.shift = np.zeros(2, int)
         self.say = say
         if mount is None:
             self.mount = load_mount()
@@ -252,6 +276,11 @@ class FollowCamera:
 
     def start(self):
         self.worker.start()
+
+    def _window(self):
+        """Called by the camera, in the worker thread, as it cuts each frame from the capture."""
+        self.shift = self.next_shift
+        return self.shift
 
     def close(self):
         self.stop.set()
@@ -405,6 +434,7 @@ class FollowCamera:
             self.tracker = ObjectLock()
         self.notice = notice
         self.origin = np.zeros(2)  # only meaningful while locked
+        self.next_shift = np.zeros(2, int)
 
     def process(self, image, stamp, previous):
         started = time.perf_counter()
@@ -421,14 +451,18 @@ class FollowCamera:
             self._publish(image, stamp, started, state, preview=preview)
             return
         attitude = attitude_at(history, stamp)  # when this frame was taken, not now
+        shift = self.shift  # this picture is the capture's centre moved by this much
+        if self.tracker.state == "Manual" and np.any(shift):
+            return  # cut before the window was centred again: a new lock starts on a centred picture
         # Tracker coordinates stay fixed to the scene: move each picture's origin by how far the
         # drone's own turning since the previous frame moved the tracked point, so tilting does
-        # not look like the object moving.
+        # not look like the object moving. last_seen is measured from the optical centre.
         if attitude is not None and self.last_attitude is not None:
-            spot = CENTER if self.last_seen is None else self.last_seen
-            self.origin = self.origin - rotation_shift(self.mount, spot - CENTER, self.last_attitude, attitude)
+            spot = np.zeros(2) if self.last_seen is None else self.last_seen
+            self.origin = self.origin - rotation_shift(self.mount, spot, self.last_attitude, attitude)
         self.last_attitude = attitude
-        origin = self.origin
+        middle = CENTER - shift          # the optical centre, and the centre box, in this picture
+        origin = self.origin + shift     # the sliding window moves the picture, not the scene
         switch = position(ch8)
         if switch is None:
             self.unlock("No fresh radio data. Lower CH8, then move it to the middle to lock.")
@@ -438,10 +472,10 @@ class FollowCamera:
             self.unlock(None)
         elif self.switch == "low" and self.tracker.state == "Manual":
             # CH8 has just left low: lock whatever is inside the centre box.
-            if not self.tracker.start(image, origin, origin + CENTER, BOX, stamp):
+            if not self.tracker.start(image, origin, origin + middle, BOX, stamp):
                 self.notice = f"{self.tracker.message} Lower CH8 to try again."
         elif self.tracker.state != "Manual":
-            self.tracker.update(image, origin, origin + CENTER, stamp)
+            self.tracker.update(image, origin, origin + middle, stamp)
         self.switch = switch
         tracker = self.tracker
         mode = MODES[tracker.state]
@@ -450,7 +484,13 @@ class FollowCamera:
         followed = tracker.state == "Following"
         shown = tracker.point is not None and tracker.state not in ("Manual", "Lost")
         seen = tracker.point - origin if shown else None  # where it is in this picture
-        self.last_seen = seen
+        self.last_seen = seen - middle if shown else None
+        # Slide the next picture after the object, as far as it has moved since: an uncertain
+        # match keeps the window where it is, and a lost one searches from the middle again.
+        if tracker.state in ("Acquiring", "Following"):
+            self.next_shift = window_shift(self.last_seen, self.room)
+        elif tracker.state != "Holding":
+            self.next_shift = np.zeros(2, int)
         offset = target = motion = None
         held = None
         if tracker.state == "Holding" and self.followed is not None:
@@ -459,15 +499,15 @@ class FollowCamera:
         if tracker.state not in ("Following", "Holding"):
             self.last_target = None
         if followed:
-            offset = tuple(round(float(v), 3) for v in (seen - CENTER) / CENTER)
+            offset = tuple(round(float(v), 3) for v in (seen - middle) / CENTER)
             # Where it is in this picture, with the attitude when the picture was taken, gives
             # the attitude that centres it.
-            target = centring_attitude(self.mount, seen - CENTER, *(attitude or (0.0, 0.0)))
+            target = centring_attitude(self.mount, seen - middle, *(attitude or (0.0, 0.0)))
             motion = self._motion(target, stamp)
         message = self.notice or MESSAGES[mode]
         if mode == "Unlocked" and switch in ("middle", "high") and not self.notice:
             message = "Lower CH8, then move it to the middle to lock the object in the box."
-        state = dict(mode=mode, message=message, ch8=ch8,
+        state = dict(mode=mode, message=message, ch8=ch8, window=[int(v) for v in shift],
                      point=seen.tolist() if shown else None, offset=offset and list(offset))
         self._publish(image, stamp, started, state,
                       followed=(offset, target, motion, stamp) if followed else held,
@@ -509,7 +549,10 @@ class FollowCamera:
             key = (number, state["mode"])  # a stalled frame may become uncertain while on screen
             if self.cached is None or self.cached[0] != key:
                 picture = image.copy()
-                x, y, r = int(CENTER[0]), int(CENTER[1]), BOX // 2
+                # The centre box marks the optical centre, which leaves the middle of the picture
+                # while the window is following an object near the edge of the camera's view.
+                slid = state.get("window") or (0, 0)
+                x, y, r = int(CENTER[0]) - slid[0], int(CENTER[1]) - slid[1], BOX // 2
                 cv2.rectangle(picture, (x - r, y - r), (x + r, y + r), (235, 235, 235), 1)
                 colour = (90, 230, 120) if state["mode"] in ("Locked", "Following") else (40, 180, 255)
                 if state.get("preview_rect") is not None:

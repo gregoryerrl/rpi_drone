@@ -5,6 +5,7 @@ import termios
 import threading
 import time
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 from pymavlink.dialects.v20 import common as mav
@@ -631,6 +632,46 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.3)
         self.assertGreater(self.fc.setpoints[-1][3], 0.36)
         self.assertLessEqual(max(s[3] for s in self.fc.setpoints), ch8_takeover.THRUST_RANGE[1])
+
+    async def test_stand_setting_never_takes_a_flying_drone(self):
+        await self.start()
+        self.fc.landed = mav.MAV_LANDED_STATE_IN_AIR  # the pilot is flying
+        self.fc.arm()
+        await self.until(lambda: self.logged("Pi waiting: PX4 reports the drone in the air"))
+        self.assertFalse(await self.offering())
+        self.fc.switch_ch8(2000)  # without a setpoint stream PX4 stays in the pilot's mode
+        await asyncio.sleep(0.3)
+        self.assertEqual((self.fc.mode, self.fc.setpoints, self.fc.mode_requests), (ACRO, [], []))
+        self.fc.switch_ch8(1000)
+        self.fc.landed = mav.MAV_LANDED_STATE_ON_GROUND
+        await self.until(lambda: self.fc.setpoints)  # back on the stand: the Pi offers again
+
+    async def test_stand_handover_continues_when_its_own_thrust_makes_px4_report_in_air(self):
+        await self.start()
+        await self.arm_and_offer()
+        self.fc.switch_ch8(2000)
+        await asyncio.sleep(0.2)
+        self.fc.landed = mav.MAV_LANDED_STATE_IN_AIR
+        self.assertTrue(await self.offering())
+        self.assertEqual(self.fc.mode, OFFBOARD)
+        with unittest.mock.patch.object(ch8_takeover, "STAND_SETTLE", 0.6):
+            self.fc.switch_ch8(1500)  # PX4 needs a few seconds to see the stand at rest again:
+            await asyncio.sleep(0.2)
+            self.fc.switch_ch8(2000)  # meanwhile CH8 can go straight back to high
+            self.assertTrue(await self.offering())
+            self.assertEqual(self.fc.mode, OFFBOARD)
+            self.fc.switch_ch8(1000)  # still "in the air" long after: that is a flying drone
+            await self.until(lambda: self.logged("Pi control off: PX4 reports the drone in the air"))
+            self.assertFalse(await self.offering())
+
+    async def test_flight_thrust_rises_with_the_measured_tilt(self):
+        await self.flying()
+        self.fc.switch_ch8(2000)
+        await asyncio.sleep(0.2)
+        self.assertAlmostEqual(self.fc.setpoints[-1][3], 0.35, places=2)
+        self.fc.roll = math.radians(25)  # a gust tips the drone; the Pi still asks for level
+        await asyncio.sleep(0.2)
+        self.assertAlmostEqual(self.fc.setpoints[-1][3], 0.35 / math.cos(math.radians(25)), places=2)
 
     async def test_flight_handover_gives_control_back_if_the_height_drifts(self):
         await self.flying()

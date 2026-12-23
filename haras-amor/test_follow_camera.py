@@ -14,7 +14,8 @@ import threading
 
 from follow_camera.camera import (BOX, CENTER, DEFAULT_FOCAL as FOCAL, DEFAULT_MOUNT, LOCK_MAX_AGE,
                                   FollowCamera, app, attitude_at, camera_frames, centring_attitude,
-                                  load_mount, next_exposure, picture_offset, ray, rotation_shift)
+                                  load_mount, next_exposure, picture_offset, ray, rotation_shift,
+                                  window_shift)
 
 
 class Scene:
@@ -298,6 +299,68 @@ def fake_camera(image):
     request.get_metadata.return_value = dict(SensorTimestamp=10**9, ExposureTime=2000, AnalogueGain=1.0)
     driver.MappedArray.return_value.__enter__.return_value.array = image
     return driver, camera
+
+
+class WideScene:
+    """A 1280 x 720 capture of a textured object, cut to the window the camera asks for."""
+
+    def __init__(self):
+        self.object = np.random.default_rng(7).integers(0, 256, (48, 48, 3), dtype=np.uint8)
+        self.place = np.zeros(2, int)  # the object, in capture pixels from the optical centre
+        self.camera = None
+
+    def frames(self, stop):
+        while not stop.is_set():
+            capture = np.full((720, 1280, 3), 90, np.uint8)
+            x, y = self.place + (640, 360)
+            capture[y - 24:y + 24, x - 24:x + 24] = self.object
+            dx, dy = self.camera._window()
+            yield capture[180 + dy:540 + dy, 320 + dx:960 + dx].copy(), time.monotonic()
+            stop.wait(1 / 40)
+
+
+class SlidingWindowTests(unittest.TestCase):
+    def test_window_stays_centred_until_the_object_nears_its_edge_and_stops_at_the_capture(self):
+        room = (320, 180)
+        np.testing.assert_array_equal(window_shift(None, room), (0, 0))
+        np.testing.assert_array_equal(window_shift((150, -80), room), (0, 0))
+        np.testing.assert_array_equal(window_shift((260, -130), room), (100, -40))
+        np.testing.assert_array_equal(window_shift((900, 500), room), (320, 180))
+        np.testing.assert_array_equal(window_shift((260, -130), (0, 0)), (0, 0))  # no zoom: no room
+
+    def test_lock_follows_an_object_past_the_edge_of_the_centred_picture(self):
+        scene = WideScene()
+        camera = scene.camera = FollowCamera(scene.frames, say=lambda _: None, mount=DEFAULT_MOUNT, zoom=2)
+        camera.start()
+        self.addCleanup(camera.close)
+
+        def until(predicate, timeout=5):
+            end = time.monotonic() + timeout
+            while not predicate():
+                self.assertLess(time.monotonic(), end, f"timed out; camera state {camera.state()}")
+                time.sleep(0.02)
+
+        camera.radio(1000)
+        until(lambda: camera.state()["mode"] == "Unlocked")
+        camera.radio(1500)
+        until(lambda: camera.state()["mode"] == "Locked")
+        goal = np.array([420, -150])  # beyond the centred 640 x 360 window, inside the capture
+        for step in range(1, 71):
+            scene.place = goal * step // 70
+            time.sleep(1 / 40)
+        until(lambda: camera.offset() is not None
+              and np.hypot(*(np.array(camera.offset()) * CENTER - goal)) < 12)
+        state = camera.state()
+        self.assertEqual(state["mode"], "Locked")
+        np.testing.assert_allclose(state["window"], (260, -60), atol=12)
+        # The object sits at the inner edge of the slid picture; steering uses the optical centre.
+        np.testing.assert_allclose(state["point"], CENTER + (160, -90), atol=12)
+        np.testing.assert_allclose(np.array(state["point"]) - CENTER + state["window"],
+                                   np.array(state["offset"]) * CENTER, atol=0.5)
+        np.testing.assert_allclose(camera.target(), centring_attitude(camera.mount, goal), atol=0.03)
+        # Unlocking returns the window to the middle, where the next lock is taken.
+        camera.radio(1000)
+        until(lambda: camera.state()["mode"] == "Unlocked" and camera.state()["window"] == [0, 0])
 
 
 class ZoomTests(unittest.TestCase):

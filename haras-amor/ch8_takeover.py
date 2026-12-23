@@ -39,7 +39,9 @@ geometry lives in follow_camera/camera.py.
 
 The Pi withdraws its setpoint when CH5 drops, CH6 moves, the radio or attitude data
 stops, the drone tilts past 30 degrees, PX4 disarms, the stand setting sees more than 1.5 m of
-climb since arming, or you press Ctrl-C. If PX4 is in Offboard at that moment, the Pi asks it
+climb since arming, or you press Ctrl-C. The stand setting also refuses to offer control while
+PX4 reports the drone in the air under your control: it holds no height, so it must never take
+a flying drone. If PX4 is in Offboard at that moment, the Pi asks it
 to return to your mode. After a withdrawal, CH8 must be low again before the Pi offers control.
 PX4 refuses to disarm in Offboard while it thinks it is flying, so lower CH8 before CH5, or use
 CH6.
@@ -82,6 +84,8 @@ CLIMB_LIMIT = 1.5          # stand setting: metres of barometric climb since arm
 PROP_WASH = 3.0            # ...plus this many metres per unit of thrust: the props' air makes the barometer
                            # read high (1.1 m at 37% on the jig, with peaks to 1.7 m)
 WASH_FADE = 0.5            # thrust per second the allowance fades by once the thrust drops
+STAND_SETTLE = 5.0         # stand setting: seconds after the Pi had the motors in which PX4 may still
+                           # report "in the air" from the Pi's own thrust (it took up to 4 s on the jig)
 TILT_RATE = math.radians(180)  # fastest change of the Pi's roll and pitch setpoint, per second;
                                # close to PX4's own 220 deg/s roll rate, so it adds little delay
 MAX_TILT = math.radians(10)    # default largest combined roll and pitch the Pi asks for
@@ -105,9 +109,12 @@ MAX_BOOST = math.radians(20)   # the boost never adds more than this
 BOOST_STILL = math.radians(30)  # rad/s: the boost only builds while the wanted lean moves slower
 # Flight setting: height hold, as an upward acceleration turned into thrust around hover.
 G = 9.81
-HOLD_OMEGA, HOLD_ZETA = 1.0, 0.9   # rad/s and damping ratio of the height hold
-MAX_VERTICAL_ACCEL = 2.0           # m/s^2 the height hold may ask for
-HOVER_LEARN = 0.02                 # hover-thrust correction per metre-second below the hold
+# Stiff enough that a gust costs little height, with about 40 degrees of phase margin left for
+# 0.2 s of delay in PX4's height and the motors.
+HOLD_OMEGA, HOLD_ZETA = 1.5, 1.0   # rad/s and damping ratio of the height hold
+MAX_VERTICAL_ACCEL = 3.0           # m/s^2 the height hold may ask for
+HOVER_LEARN = 0.04                 # hover-thrust correction per metre-second below the hold
+LIFT_TILT = math.radians(50)       # the thrust is raised for the measured tilt up to this angle
 THRUST_RANGE = (0.10, 0.75)        # collective thrust limits while the Pi holds height
 HEIGHT_LIMIT = 1.0                 # metres from the hold at which the Pi gives control back
 FLIGHT_CEILING = 3.0               # metres above the arming point; no flight handover above it
@@ -196,6 +203,7 @@ class Takeover:
         self.roll = self.pitch = self.yaw = None
         self.z = self.vz = self.px4_thrust = self.landed_state = None
         self.wash = 0.0           # recent thrust, for the barometer's error in the props' air
+        self.stand_ended = -math.inf  # when the Pi last had the motors in the stand setting
         self.hover = None  # hover thrust for the flight setting
         self.reset_follow()
         self.thrust = thrust
@@ -312,6 +320,12 @@ class Takeover:
         climb = self.altitude - self.arm_altitude
         if self.flight:
             return self.flight_problem(now, climb)
+        if (self.held_yaw is None and self.landed_state == mav.MAV_LANDED_STATE_IN_AIR
+                and now - self.stand_ended > STAND_SETTLE):
+            # The stand setting holds no height: it would drop a flying drone to its base thrust.
+            # Once the Pi has the motors on the stand, PX4 reports "in the air" from the thrust
+            # alone, and for a few seconds after.
+            return "PX4 reports the drone in the air, and the stand setting holds no height (fly with --flight)"
         wash = PROP_WASH * self.wash if now - self.thrust_time <= THRUST_TIMEOUT else 0.0
         if climb > CLIMB_LIMIT + wash:
             self.session = False  # A climb ends a stand session until PX4 is armed again.
@@ -379,6 +393,8 @@ class Takeover:
                     request_mode = self.centre_thrust is not None and self.camera is not None
             else:
                 self.follow(now)
+            if self.held_yaw is not None and not self.flight:
+                self.stand_ended = now
             self.thrust = self.lift() if self.flight else self.stand_lift()
             yaw = self.yaw if self.held_yaw is None else self.held_yaw
             command = self.command()
@@ -417,8 +433,9 @@ class Takeover:
         accel = HOLD_OMEGA ** 2 * below + 2 * HOLD_ZETA * HOLD_OMEGA * self.vz
         accel = clamp(accel, -MAX_VERTICAL_ACCEL, MAX_VERTICAL_ACCEL)  # upward, m/s^2
         self.hover = clamp(self.hover + HOVER_LEARN * below * SETPOINT_PERIOD, *THRUST_RANGE)
-        # A tilted drone needs more thrust for the same lift.
-        level = math.cos(self.tilt[0]) * math.cos(self.tilt[1])
+        # A tilted drone needs more thrust for the same lift. Use the tilt it has, not the tilt
+        # asked for: a gust tips the drone before the Pi asks for anything.
+        level = max(math.cos(self.roll) * math.cos(self.pitch), math.cos(LIFT_TILT))
         return clamp(self.hover * (1 + accel / G) / level, *THRUST_RANGE)
 
     def stand_lift(self):

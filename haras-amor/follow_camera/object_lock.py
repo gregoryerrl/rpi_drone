@@ -265,6 +265,12 @@ class ObjectLock:
             self.candidate = None
             self.checks += 1
             jump = far > 0.3 * self.side
+            if jump and self.sure and score < FIND and np.hypot(*self.velocity) > FAST / 2 and error @ self.velocity < 0:
+                # A weak match that trails a fast-moving flow is the network seeing motion blur:
+                # it must not pull a healthy flow back. (A flow stuck on the background stands
+                # still, and then even a weak match is believed.) Without agreement the lock
+                # turns uncertain and the picture is searched.
+                continue
             self.agreed = max(self.agreed, stamp)
             step, seen = CORRECTION * error, place + origin
             low, high = (k * self.first_side for k in SIZE_RANGE)
