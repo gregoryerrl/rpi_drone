@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Camera loss · Offline scenarios</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#eff3f4; color:#162e3c; font:16px/1.5 system-ui,sans-serif }
+main { max-width:920px; margin:3rem auto; padding:0 1rem }
+header,nav,.line { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap }
+header { color:#216963; font-weight:700; letter-spacing:.08em; text-transform:uppercase; font-size:.8rem }
+h1 { font-size:clamp(1.9rem,4vw,2.5rem); line-height:1.18; letter-spacing:-.035em; margin:.7rem 0 }
+h2,p { margin:.4rem 0 }
+section { background:white; border:1px solid #d7e0e3; padding:clamp(15px,3vw,28px); border-radius:16px; margin-top:1.3rem }
+select,button { font:inherit; padding:.55rem .9rem; border-radius:8px; border:1px solid #acbec6; color:inherit; background:white; cursor:pointer; max-width:100% }
+button:disabled { opacity:.48; cursor:default }
+#next { background:#155c59; border-color:#155c59; color:white }
+ol { display:flex; list-style:none; padding:0; gap:.3rem; margin:1.5rem 0 }
+li { flex:1; padding-top:.5rem; border-top:5px solid #d5e0e2; font-size:.88rem; color:#586b79 }
+li.done { border-color:#82b8ae }
+li[aria-current] { border-color:#155c59; color:#155c59; font-weight:700 }
+#status { font-weight:750; padding:.25rem .55rem; border-radius:6px; background:#ddf4ea; color:#164d44 }
+#status[data-warning] { background:#fff0d3; color:#884306 }
+dl { display:grid; grid-template-columns:repeat(3,1fr); gap:.5rem; margin:1.3rem 0 }
+dl div { padding:.7rem; background:#f3f6f7; border-radius:8px }
+dt,small,#source { color:#506877; font-size:.87rem }
+dd { margin:.3rem 0 0; font-weight:650 }
+#source { border-top:1px solid #d7e0e3; padding-top:1rem; margin-top:1rem }
+aside { margin:1.3rem 0; border-left:4px solid #a36020; padding:.25rem 1rem }
+@media(max-width:620px) { main { margin-top:1.6rem } dl { grid-template-columns:1fr } li { font-size:.75rem } ol { flex-wrap:wrap } li { flex-basis:29% } select { width:100% } }
+</style>
+<main>
+<header><span>Haras Amor &nbsp; / &nbsp; Offline scenario review</span><span>No aircraft connection</span></header>
+<h1>What happens if the camera loses lock?</h1>
+<p>Step through a proposed sequence with pilot-authorized takeoff. This page uses illustrative events only. It cannot arm, fly or change a setting.</p>
+<section>
+<div class="line">
+<label for="scenario"><b>Example</b></label>
+<select id="scenario">
+<option value="record">Run 79 · Invalid position</option>
+<option value="confirmed">Valid position · Hold confirmed</option>
+<option value="denied">Valid position · Hold rejected</option>
+<option value="silent">Valid position · No confirmation</option>
+<option value="loss">Position fails during camera loss</option>
+<option value="return">Object reappears after Hold</option>
+</select>
+</div>
+<ol id="timeline"></ol>
+<div aria-live="polite">
+<div class="line"><small id="counter"></small><span id="status"></span></div>
+<h2 id="heading"></h2>
+<p id="detail"></p>
+<dl><div><dt>Position estimate</dt><dd id="position"></dd></div>
+<div><dt>Camera</dt><dd id="camera"></dd></div><div><dt>Simulated state</dt><dd id="mode"></dd></div></dl>
+</div>
+<nav><button id="back">Back</button><button id="start">Restart example</button><button id="next">Next event →</button></nav>
+<p id="source"></p>
+</section>
+<aside><b>Installed stand behavior</b><br>The stand levels when tracking becomes uncertain and settles to 20% collective at level without a lock. It cannot hold altitude. Keep the aircraft restrained. This walkthrough does not activate any flight features.</aside>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const eventRow = (label, status, heading, detail, position, camera, mode, warning=false) =>
+  ({label, status, heading, detail, position, camera, mode, warning});
+const example = [
+  eventRow('Ground','Waiting','Camera lock alone cannot authorize launch',
+    'A centred image does not measure distance, clearance or the lift required to hover. In this example the pilot separately authorizes a simulated takeoff.',
+    'Valid','Locked','On ground'),
+  eventRow('Takeoff','Illustration','Controlled ascent',
+    'The simulated altitude controller manages the ascent. The camera has no control over thrust.',
+    'Valid','Locked','Takeoff'),
+  eventRow('Stable','Illustration','The aircraft settles into a hover',
+    'The simulated pilot is using Position mode with centred controls. The camera observes the object independently.',
+    'Valid','Locked','Position'),
+];
+const pending = eventRow('Lock lost','Unconfirmed','The object disappears',
+  'In this example the camera stops reporting a usable object. The simulated flight controller receives a Hold request. A request alone does not confirm a mode change.',
+  'Valid','Lost','Hold requested',true);
+const confirmed = eventRow('Confirmed','Simulated','The flight controller reports Hold',
+  'The example includes a positive Hold report and a valid position estimate. Actual aircraft motion would still need separate verification.',
+  'Valid','Lost','Hold reported');
+const traces = {
+  record: [eventRow('Review','Blocked','Run 79 cannot establish position hold',
+    'Height was valid in 229 of 229 samples. Horizontal position was valid in 0 of 229. PX4 marked global position invalid in all 44 status reports. This example stays on the ground.',
+    'Invalid','Irrelevant','Ground only',true)],
+  confirmed: [...example,pending,confirmed],
+  denied: [...example,pending,eventRow('Rejected','Unconfirmed','The controller rejects Hold',
+    'The example stops here. The display must flag the rejection and leave control with the pilot or existing safety system. There is no confirmed Hold.',
+    'Valid','Lost','Hold rejected',true)],
+  silent: [...example,pending,eventRow('No reply','Unconfirmed','The mode report never arrives',
+    'The requested mode remains unknown. A working camera connection cannot confirm the vehicle’s flight mode.',
+    'Valid','Lost','Unknown',true)],
+  loss: [...example,eventRow('Lock lost','Unavailable','Position data also becomes invalid',
+    'Height data alone cannot establish a fixed location. This example cannot claim a position hold and ends with a pilot alert.',
+    'Invalid','Lost','Hold unavailable',true)],
+  return: [...example,pending,confirmed,eventRow('Reappears','Paused','The object returns to view',
+    'Reacquiring the image does not restart movement or change thrust. A new pilot decision is required.',
+    'Valid','Visible','Hold reported')]
+};
+let index=0;
+function render() {
+  const key=el('scenario').value, rows=traces[key], current=rows[index];
+  el('timeline').replaceChildren(...rows.map((row,i)=>{
+    const li=document.createElement('li');
+    li.textContent=row.label;
+    if(i<index) li.className='done';
+    if(i===index) li.setAttribute('aria-current','step');
+    return li;
+  }));
+  for(const field of ['status','heading','detail','position','camera','mode']) el(field).textContent=current[field];
+  el('status').toggleAttribute('data-warning',current.warning);
+  el('counter').textContent='Event '+(index+1)+' of '+rows.length;
+  el('back').disabled=el('start').disabled=index===0;
+  el('next').disabled=index===rows.length-1;
+  el('source').textContent=key==='record' ?
+    'Historical snapshot from run_79.ulg on 22 December 2026. This file contains no verified hover. Choose another example to explore synthetic outcomes.' :
+    'Synthetic example only. No live telemetry, aircraft physics or PX4 firmware is running here.';
+}
+el('scenario').onchange=el('start').onclick=()=>{index=0;render()};
+el('back').onclick=()=>{if(index>0) index--;render()};
+el('next').onclick=()=>{if(index+1<traces[el('scenario').value].length) index++;render()};
+render();
+</script>
+</html>

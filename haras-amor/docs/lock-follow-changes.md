@@ -17,12 +17,20 @@ Branch `pi-lock-follow`, compared with `main`. Paths are relative to `haras-amor
 | File | Role |
 |---|---|
 | `ch8_takeover.py` | Sends roll, pitch and collective thrust to PX4 at 50 Hz in Offboard mode. The stand service requests 50% while steering and ramps to 100% within 3° of centre on a confirmed lock. Without a lock it settles to 20% at level. PX4 controls each motor. Flight mode uses height hold. |
-| `follow_camera/camera.py` | Camera at 60 fps with a 4 ms shutter that opens up to 16 ms in the dark. Looks up the drone's attitude at each frame's mid-exposure. Exact rotation geometry for tracking and for the centring lean. |
+| `follow_camera/camera.py` | Camera at 60 fps with −2 EV compensation and a 2 ms initial exposure. The shutter adapts to sky and shade from 30 µs (subject to the sensor minimum) to 16 ms. At 2× it crops the centre 640 × 360 pixels from 1280 × 720 and scales the 1× mount calibration for tracking, steering and the centring check. It looks up attitude at mid-exposure. |
 | `follow_camera/object_lock.py` | The tracker: optical flow on every frame, checked by a small neural network (`follow_camera/models/`, Apache 2.0) that pulls the lock back if it slips and finds a lost object again. |
-| `follow_camera/index.html` | Camera preview website, port 8004. |
-| `ch8-takeover.service` | Runs `ch8_takeover.py --max-tilt 30 --max-thrust 50 --centre-thrust 100` at boot. The stand must restrain the aircraft at full thrust. |
+| `follow_camera/index.html` | Camera preview on port 8004. The video badge distinguishes tracker zoom from browser-only magnification. |
+| `ch8-takeover.service` | Runs `ch8_takeover.py --max-tilt 30 --max-thrust 50 --centre-thrust 100 --zoom 2` at boot. The stand must restrain the aircraft at full thrust. |
 
 ## Calibration and diagnostics
+
+After one second of continuous stand control, the service logs a `Stand first second` line.
+Timing starts at the first setpoint after the Pi confirms CH8 high. The Offboard delay measures
+when the Pi received a fresh mode report. PX4 may have switched earlier. The roll and pitch
+figures are the largest absolute differences between each command including boost and the
+latest measured attitude during that second. The camera's object offset is a separate measure.
+
+To read the latest handovers since boot, run `journalctl --user -u ch8-takeover.service -b -g 'Stand first second'`.
 
 | File | Role |
 |---|---|

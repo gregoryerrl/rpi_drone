@@ -1,4 +1,5 @@
 import json
+import sys
 import time
 import unittest
 import unittest.mock
@@ -11,9 +12,9 @@ from pathlib import Path
 import tempfile
 import threading
 
-from follow_camera.camera import (BOX, CENTER, DEFAULT_FOCAL as FOCAL, DEFAULT_MOUNT, LOCK_MAX_AGE, FollowCamera, app,
-                                  attitude_at, centring_attitude, load_mount, next_exposure, picture_offset, ray,
-                                  rotation_shift)
+from follow_camera.camera import (BOX, CENTER, DEFAULT_FOCAL as FOCAL, DEFAULT_MOUNT, LOCK_MAX_AGE,
+                                  FollowCamera, app, attitude_at, camera_frames, centring_attitude,
+                                  load_mount, next_exposure, picture_offset, ray, rotation_shift)
 
 
 class Scene:
@@ -226,12 +227,16 @@ class FollowCameraTests(unittest.TestCase):
         self.addCleanup(page.close)
         self.assertEqual(page.status_code, 200)
         self.assertIn(b"<title>Haras Amor camera</title>", page.data)
+        self.assertIn(b"Tracker zoom", page.data)
+        self.assertIn(b'id="zoom-label"', page.data)
         state = client.get("/api/state").get_json()
         self.assertEqual((state["mode"], state["size"]), ("Unlocked", [640, 360]))
         self.assertGreater(state["fps"], 10)
         frame = client.get("/frame.jpg")
         self.assertEqual(frame.mimetype, "image/jpeg")
         info = json.loads(frame.headers["X-Camera"])
+        self.assertEqual(info["zoom"], 1)
+        self.assertEqual(info["exposure_ev"], -2.0)
         self.assertEqual(info["ch8"], 1000)
         self.assertEqual(info["drone"], dict(armed=False, mode="Acro", control=None))
         self.assertLess(info["age_ms"], 1000)
@@ -285,16 +290,137 @@ class MountTests(unittest.TestCase):
             np.testing.assert_array_equal(load_mount(path), DEFAULT_MOUNT)
 
 
+def fake_camera(image):
+    driver = unittest.mock.MagicMock()
+    camera = driver.Picamera2.return_value.__enter__.return_value
+    camera.camera_controls = {"ExposureTime": (30, 66666, 1000), "AeConstraintMode": (0, 2, 0)}
+    request = camera.wait.return_value
+    request.get_metadata.return_value = dict(SensorTimestamp=10**9, ExposureTime=2000, AnalogueGain=1.0)
+    driver.MappedArray.return_value.__enter__.return_value.array = image
+    return driver, camera
+
+
+class ZoomTests(unittest.TestCase):
+    def test_camera_copies_the_middle_of_the_larger_frame_at_full_detail(self):
+        detail = np.random.default_rng(2).integers(0, 256, (360, 640, 3), np.uint8)
+        source = np.zeros((720, 1280, 3), np.uint8)
+        source[180:540, 320:960] = detail
+        for zoom, raw in ((1, detail.copy()), (2, source)):
+            driver, camera = fake_camera(raw)
+            follow = FollowCamera(mount=QUARTER_TURN, zoom=zoom)
+            with unittest.mock.patch.dict(sys.modules, {"picamera2": driver}):
+                frames = follow.frames(follow.stop)
+                image, stamp = next(frames)
+                frames.close()
+            config = camera.create_video_configuration.call_args.kwargs
+            self.assertEqual(config["main"]["size"], (640 * zoom, 360 * zoom))
+            self.assertEqual(config["controls"]["FrameRate"], 60)
+            camera.wait.return_value.release.assert_called_once()
+            raw.fill(0)  # reusing the camera buffer must not change the tracked frame
+            np.testing.assert_array_equal(image, detail)
+            follow.process(image, stamp, None)
+            jpeg, state = follow.jpeg()
+            self.assertEqual((state["zoom"], state["box"], state["size"]), (zoom, 64, [640, 360]))
+            self.assertEqual(cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR).shape, detail.shape)
+
+    def test_zoom_preserves_steering_rotation_compensation_and_centre_error(self):
+        base = SKEWED.copy()
+        image = np.zeros((360, 640, 3), np.uint8)
+        offset = np.array([40., -18.])
+        tilt = (0.12, -0.06)
+        results = []
+        for zoom in (1, 2):
+            camera = FollowCamera(mount=base, zoom=zoom)
+            camera.radio(2000)
+            camera.attitude(*tilt, 10.0)
+            camera.tracker = unittest.mock.Mock(state="Following", point=CENTER + offset * zoom,
+                                                sure=True, agreed=10.0)
+            with unittest.mock.patch("follow_camera.camera.time.monotonic", return_value=10.0):
+                camera.process(image, 10.0, None)
+                results.append((*camera.target(), camera.lock_error(*tilt)))
+            shift = rotation_shift(camera.mount, offset * zoom, tilt, (0., 0.))
+            np.testing.assert_allclose(shift, zoom * rotation_shift(base, offset, tilt, (0., 0.)))
+        np.testing.assert_allclose(results[0], results[1])
+        np.testing.assert_array_equal(base, SKEWED)
+
+    def test_zoom_does_not_turn_a_default_mount_into_a_calibration(self):
+        with unittest.mock.patch("follow_camera.camera.load_mount", return_value=DEFAULT_MOUNT):
+            self.assertFalse(FollowCamera(zoom=2, say=lambda _: None).calibrated)
+        with self.assertRaises(ValueError):
+            FollowCamera(zoom=3)
+
+    def test_incorrect_capture_size_is_rejected_and_buffer_released(self):
+        driver, camera = fake_camera(np.zeros((360, 640, 3), np.uint8))
+        with unittest.mock.patch.dict(sys.modules, {"picamera2": driver}):
+            with self.assertRaisesRegex(RuntimeError, "1280×720"):
+                next(camera_frames(threading.Event(), zoom=2))
+        camera.wait.return_value.release.assert_called_once()
+
+
 class ExposureTests(unittest.TestCase):
+    def test_fast_sky_response_uses_the_trackers_crop_and_respects_the_sensor_minimum(self):
+        raw = np.full((720, 1280, 3), 255, np.uint8)
+        crop = raw[180:540, 320:960]
+        crop[:] = 130
+        crop[:40, :40] = 255  # a small reflection and bright surroundings outside the crop
+        driver, camera = fake_camera(raw)
+        camera.camera_controls["ExposureTime"] = (60, 66666, 1000)
+        metadata = camera.wait.return_value.get_metadata.return_value
+        metadata["AnalogueGain"] = 8.0
+        with unittest.mock.patch.dict(sys.modules, {"picamera2": driver}):
+            frames = camera_frames(threading.Event(), zoom=2)
+            self.addCleanup(frames.close)
+            for _ in range(15):
+                next(frames)
+            camera.set_controls.assert_not_called()
+            controls = camera.create_video_configuration.call_args.kwargs["controls"]
+            self.assertEqual(controls["AeConstraintMode"], 1)
+            crop[:100] = 255  # broad washout while gain is still catching up
+            for wanted in (1000, 500, 250, 125, 62, 60):
+                for _ in range(5):
+                    next(frames)
+                camera.set_controls.assert_called_with({"ExposureTime": wanted})
+            crop[:] = 40
+            metadata["AnalogueGain"] = 15.0
+            for _ in range(5):
+                next(frames)
+            camera.set_controls.assert_called_with({"ExposureTime": 120})
+
+    def test_daylight_can_shorten_the_shutter_and_recover_without_hunting(self):
+        exposure = 2000
+        for expected in (1000, 500, 250, 125, 62, 31, 30, 30):
+            exposure = next_exposure(exposure, 1.0)
+            self.assertEqual(exposure, expected)
+        self.assertEqual(next_exposure(100, 2.5), 100)
+        for _ in range(7):
+            exposure = next_exposure(exposure, 8.0)
+        self.assertEqual(exposure, 2000)
+
+    def test_camera_applies_darker_exposure_and_responds_to_low_gain(self):
+        driver, camera = fake_camera(np.zeros((360, 640, 3), np.uint8))
+        with unittest.mock.patch.dict(sys.modules, {"picamera2": driver}):
+            frames = camera_frames(threading.Event())
+            try:
+                for _ in range(15):
+                    next(frames)
+                controls = camera.create_video_configuration.call_args.kwargs["controls"]
+                self.assertEqual(controls["ExposureValue"], -2.0)
+                self.assertEqual(controls["ExposureTime"], 2000)
+                self.assertEqual(controls["FrameRate"], 60)
+                self.assertEqual(controls["AnalogueGainMode"], 0)
+                camera.set_controls.assert_called_once_with({"ExposureTime": 1000})
+            finally:
+                frames.close()
+
     def test_the_shutter_opens_in_the_dark_and_shortens_in_light(self):
-        exposure = 4000
+        exposure = 2000
         for _ in range(20):
             exposure = next_exposure(exposure, 15.7)
         self.assertEqual(exposure, 16000)
         self.assertEqual(next_exposure(8000, 8.0), 8000)  # comfortable gain: leave it
         for _ in range(20):
             exposure = next_exposure(exposure, 2.0)
-        self.assertEqual(exposure, 4000)
+        self.assertEqual(exposure, 2000)
 
 
 class CalibratedTests(unittest.TestCase):
@@ -308,6 +434,48 @@ class CalibratedTests(unittest.TestCase):
 
 
 class ThrustLockTests(unittest.TestCase):
+    def test_stand_levelling_clears_the_green_lock_even_when_the_image_is_stalled(self):
+        camera = FollowCamera(mount=DEFAULT_MOUNT, say=lambda _: None)
+        camera.radio(2000)
+        camera.attitude(0, 0, 10.0)
+        camera.tracker = unittest.mock.Mock(state="Following", point=CENTER + (18, 0),
+                                            sure=True, agreed=10.0)
+        with unittest.mock.patch("follow_camera.camera.time.monotonic", return_value=10.0) as clock:
+            camera.process(np.zeros((360, 640, 3), np.uint8), 10.0, None)
+            green, state = camera.jpeg()
+            self.assertEqual(state["mode"], "Following")
+            clock.return_value += LOCK_MAX_AGE + 0.01
+            camera.vehicle(dict(control="Pi", stand_levelling=True))
+            amber, state = camera.jpeg()
+            self.assertNotEqual(amber, green)
+            self.assertEqual(state["mode"], "Holding")
+            self.assertIn("levelling", state["message"])
+            self.assertIsNone(state["offset"])
+
+    def test_middle_lock_can_steer_immediately_but_extra_thrust_needs_a_high_frame(self):
+        camera = FollowCamera(mount=DEFAULT_MOUNT, say=lambda _: None)
+        camera.radio(1500)
+        camera.attitude(0, 0, 10.0)
+        tracker = camera.tracker = unittest.mock.Mock(state="Following", point=CENTER + (18, 0),
+                                                      sure=True, agreed=10.0)
+        image = np.zeros((360, 640, 3), np.uint8)
+        with unittest.mock.patch("follow_camera.camera.time.monotonic", return_value=10.0) as clock:
+            camera.process(image, 10.0, None)
+            camera.radio(2000)
+            target, motion = camera.steering(confirmed=True)
+            self.assertLess(target[0], 0)
+            self.assertEqual(motion, (0, 0))
+            self.assertIsNone(camera.lock_error(0, 0))
+            camera.process(image, 10.0, None)
+            self.assertIsNotNone(camera.lock_error(0, 0))
+            clock.return_value += LOCK_MAX_AGE + 0.01
+            self.assertIsNone(camera.steering(confirmed=True))
+            clock.return_value = 10.0
+            for tracker.state, tracker.sure in (("Following", False), ("Holding", True)):
+                camera.process(image, 10.0, None)
+                self.assertIsNone(camera.steering(confirmed=True))
+                self.assertIsNotNone(camera.steering())  # flight retains its brief hold
+
     def test_extra_thrust_needs_a_recent_confirmed_sighting_and_attitude(self):
         camera = FollowCamera(mount=DEFAULT_MOUNT, say=lambda _: None)
         camera.radio(2000)

@@ -26,6 +26,13 @@
   .view { position: relative; background: #050806; border: 1px solid var(--line); border-radius: 10px;
           overflow: hidden; aspect-ratio: 16 / 9; }
   .view img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  .view img.enlarged { transform: scale(2); }
+  .zoom-label, .zoom-action { position: absolute; right: 10px; padding: 5px 10px; border-radius: 7px;
+          color: #fff; background: rgba(5, 8, 6, .85); font: 600 .84rem/1.4 system-ui, sans-serif; }
+  .zoom-label { top: 10px; pointer-events: none; }
+  .preview-label { left: 10px; right: auto; color: var(--warn); }
+  .zoom-action { bottom: 10px; border: 1px solid #9fb2a6; cursor: pointer; min-height: 40px; }
+  .zoom-action:hover, .zoom-action:focus-visible { border-color: var(--ok); color: var(--ok); }
   .offline { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; text-align: center;
              color: var(--muted); background: rgba(5, 8, 6, .85); }
   .side { display: grid; gap: 16px; }
@@ -43,6 +50,8 @@
   .target::after { top: 50%; left: 0; right: 0; height: 1px; }
   .target i { position: absolute; z-index: 1; width: 10px; height: 10px; margin: -5px 0 0 -5px;
               border-radius: 50%; background: var(--ok); }
+  #detail { margin: 12px 0 0; }
+  #detail canvas { display: block; width: 100%; border-radius: 6px; background: #0c110e; }
   .note { color: var(--muted); font-size: .85rem; margin: 6px 0 0; min-height: 1.3em; }
   .switch { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 10px; }
   .switch span { text-align: center; padding: 6px 4px; border: 1px solid var(--line); border-radius: 6px;
@@ -59,6 +68,9 @@
     <div class="view">
       <img id="view" width="640" height="360"
            alt="Live aircraft camera. The white box marks what CH8 middle locks; a coloured box tracks the locked object.">
+      <span id="zoom-label" class="zoom-label" hidden></span>
+      <span id="preview-label" class="zoom-label preview-label" hidden>Disarmed · Visual only</span>
+      <button id="zoom-action" class="zoom-action" type="button" hidden>Zoom preview</button>
       <div id="offline" class="offline">Waiting for video…</div>
     </div>
     <div class="side">
@@ -66,7 +78,11 @@
         <h2 id="lock-title">Target lock</h2>
         <p id="mode" class="status idle">–</p>
         <p id="message" class="message" aria-live="polite"></p>
-        <div class="target" title="Where the locked object is in the picture"><i id="marker" hidden></i></div>
+        <div class="target" id="target-map" title="Where the locked object is in the tracker's frame"><i id="marker" hidden></i></div>
+        <figure id="detail" hidden>
+          <canvas id="crop" width="320" height="180" aria-label="Close-up of the outlined object"></canvas>
+          <figcaption id="crop-label" class="note"></figcaption>
+        </figure>
         <p id="offset" class="note"></p>
       </section>
       <section class="panel" aria-labelledby="ch8-title">
@@ -80,6 +96,8 @@
         <h2 id="camera-title">Camera</h2>
         <dl>
           <dt>Status</dt><dd id="camera">–</dd>
+          <dt>Tracker zoom</dt><dd id="zoom">–</dd>
+          <dt>Exposure compensation</dt><dd id="exposure">–</dd>
           <dt>Frame rate</dt><dd id="fps">–</dd>
           <dt>Frame age</dt><dd id="age">–</dd>
           <dt>Tracking time</dt><dd id="proc">–</dd>
@@ -103,7 +121,10 @@
       </section>
     </div>
   </div>
-  <footer>CH8 low unlocks, middle locks the object in the white box, and high lets the Pi tilt the drone (roll and
+  <footer id="preview-help" hidden>With the stand disarmed, CH8 middle selects one distinct object anywhere touching
+    the white square. A green outline confirms the selection. CH8 high follows it on screen and CH8 low clears it.
+    This selection cannot steer the drone and clears if the aircraft arms or loses its connection.</footer>
+  <footer id="control-help">CH8 low unlocks, middle locks the object in the white box, and high lets the Pi tilt the drone (roll and
     pitch, within its tilt limit) to keep it in the middle. The Pi requests collective thrust. PX4 adjusts each motor to steer.
     Secure the stand for full thrust. In flight mode the Pi holds height. Keep the throttle stick at hover for handover.</footer>
 </main>
@@ -128,7 +149,46 @@ function standThrust(d) {
 }
 const angles = (roll, pitch) => 'roll ' + (roll > 0 ? '+' : '') + roll.toFixed(1) + '° · pitch '
                                 + (pitch > 0 ? '+' : '') + pitch.toFixed(1) + '°';
+let previewZoom = null;
+let latestFrame;
+function showZoom(state) {
+  // Older services send the original view without a zoom field. Enlarge it locally
+  // until the tracker restarts with the new crop. Never magnify a 2× feed twice.
+  const tracker = state.zoom ?? 1;
+  const enlarged = tracker === 1 && (previewZoom ?? (state.zoom == null));
+  el('view').classList.toggle('enlarged', enlarged);
+  el('zoom').textContent = tracker + '×';
+  el('zoom-label').hidden = !el('offline').hidden;
+  el('zoom-label').textContent = enlarged ? '2× · Preview only' : tracker + '× · Tracker';
+  el('zoom-action').hidden = tracker !== 1 || !el('offline').hidden;
+  el('zoom-action').textContent = enlarged ? 'Show 1×' : 'Preview 2×';
+}
+el('zoom-action').addEventListener('click', () => {
+  previewZoom = !el('view').classList.contains('enlarged');
+  showZoom(latestFrame);
+});
+el('view').addEventListener('load', () => {
+  if (!latestFrame?.preview_only || !latestFrame.preview_rect || !el('offline').hidden) return;
+  const [x, y, w, h] = latestFrame.preview_rect;
+  const canvas = el('crop'), ctx = canvas.getContext('2d');
+  // Keep the outline centred in the detail view while the main view shows the whole scene.
+  const height = Math.max(32, h + 16, (w + 16) * canvas.height / canvas.width);
+  const width = height * canvas.width / canvas.height;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(el('view'), x + (w - width) / 2, y + (h - height) / 2, width, height,
+                0, 0, canvas.width, canvas.height);
+  el('crop-label').textContent = 'Selection detail · ' + w + ' × ' + h + ' px in camera image';
+  el('detail').hidden = false;
+});
 function show(state) {
+  latestFrame = state;
+  showZoom(state);
+  const preview = state.preview_only === true;
+  if (!preview || !state.preview_rect || !el('offline').hidden) el('detail').hidden = true;
+  el('preview-label').hidden = !preview || !el('offline').hidden;
+  el('preview-help').hidden = !preview;
+  el('control-help').hidden = el('target-map').hidden = preview;
+  el('lock-title').textContent = preview ? 'Visual selection only' : 'Target lock';
   tone(el('mode'), tones[state.mode] || 'idle');
   el('mode').textContent = state.mode;
   if (el('message').textContent !== state.message) el('message').textContent = state.message;
@@ -143,6 +203,7 @@ function show(state) {
   const place = state.ch8 == null ? null : state.ch8 < 1250 ? 'low' : state.ch8 <= 1750 ? 'middle' : 'high';
   for (const p of ['low', 'middle', 'high']) el(p).classList.toggle('on', p === place);
   el('camera').textContent = state.mode === 'Camera off' ? 'Off' : 'Live';
+  el('exposure').textContent = state.exposure_ev == null ? '–' : state.exposure_ev + ' EV';
   el('fps').textContent = state.fps == null ? '–' : state.fps.toFixed(1) + ' fps';
   el('age').textContent = state.age_ms == null ? '–' : state.age_ms + ' ms';
   el('proc').textContent = state.proc_ms == null ? '–' : state.proc_ms + ' ms per frame';
@@ -186,6 +247,7 @@ async function next() {
     show(state);
   } catch (e) {
     el('offline').hidden = false;
+    el('detail').hidden = el('preview-label').hidden = el('zoom-label').hidden = el('zoom-action').hidden = true;
     el('offline').textContent = e.message || 'Camera offline';
     tone(el('link'), 'bad');
     el('link').textContent = 'Offline';

@@ -88,6 +88,7 @@ class FakeCamera:
 
     def __init__(self):
         self.ch8 = "unset"
+        self.confirmed = True
         self.goal = self.rate = self.drone = self.tilt = self.tilt_time = None
 
     def radio(self, ch8):
@@ -99,16 +100,15 @@ class FakeCamera:
     def attitude(self, roll, pitch, stamp=None):
         self.tilt, self.tilt_time = (roll, pitch), stamp
 
-    def target(self):
-        return self.goal
+    def steering(self, confirmed=False):
+        if self.goal is None or (confirmed and not self.confirmed):
+            return None
+        return self.goal, self.rate or (0.0, 0.0)
 
     def lock_error(self, roll, pitch):
         if self.goal is None or self.ch8 is None or self.ch8 <= ch8_takeover.SWITCH_ON:
             return None
         return math.hypot(self.goal[0] - roll, self.goal[1] - pitch)
-
-    def motion(self):
-        return self.rate
 
     def summary(self):
         return "fake"
@@ -151,6 +151,125 @@ class UnpluggedTests(unittest.TestCase):
         link.port, link.offering = DeadPort(), False
         link.close()  # main() then retries the connection every 5 s
         self.assertTrue(link.port.closed)
+
+
+class StandTimingTests(unittest.TestCase):
+    """Advance the stand at its setpoint period, decoding the actual outgoing MAVLink bytes."""
+
+    def setUp(self):
+        self.camera = FakeCamera()
+        self.lines = []
+        with patch.object(ch8_takeover, "Serial"):
+            link = self.link = ch8_takeover.Takeover(camera=self.camera, say=self.lines.append,
+                                                     centre_thrust=1.0, max_tilt=math.radians(30))
+        self.parser = mav.MAVLink(None)
+        self.now = 10.0
+        link.system, link.session, link.armed = 1, True, True
+        link.mode, link.heartbeat_time = (ACRO, 0), self.now
+        link.roll = link.pitch = link.yaw = link.arm_altitude = link.altitude = 0.0
+        link.ch5, link.ch6 = 2000, 1000
+        self.step(1000)
+
+    def step(self, ch8=2000):
+        link = self.link
+        link.port.write.reset_mock()
+        link.ch8 = ch8
+        link.radio_time = link.attitude_time = link.altitude_time = self.now
+        link.step(self.now)
+        self.now += ch8_takeover.SETPOINT_PERIOD
+        packet = b"".join(call.args[0] for call in link.port.write.call_args_list)
+        return self.parser.parse_buffer(packet) or []
+
+    def test_first_cycle_steers_and_requests_one_mode_report_after_the_setpoint(self):
+        self.camera.goal = (math.radians(8), math.radians(-5))
+        self.assertEqual(self.step(1500)[0].q, [1, 0, 0, 0])
+        first, request = self.step()
+        self.assertEqual(first.get_type(), "SET_ATTITUDE_TARGET")
+        limit = ch8_takeover.TILT_RATE * ch8_takeover.SETPOINT_PERIOD
+        for expected, actual in zip(ch8_takeover.quaternion(limit, -limit, 0.0), first.q):
+            self.assertAlmostEqual(expected, actual, places=6)
+        self.assertEqual(request.get_type(), "COMMAND_LONG")
+        self.assertEqual((request.command, request.param1),
+                         (mav.MAV_CMD_REQUEST_MESSAGE, mav.MAVLINK_MSG_ID_HEARTBEAT))
+        for _ in range(5):
+            self.assertEqual([m.get_type() for m in self.step()], ["SET_ATTITUDE_TARGET"])
+        self.step(1500)
+        self.assertIsNone(self.link.last_short)
+        self.assertEqual(self.link.boost, (0.0, 0.0))
+        self.assertEqual(len(self.step()), 2)
+
+    def test_previous_offboard_report_cannot_start_a_new_centred_ramp(self):
+        self.camera.goal = (0.0, 0.0)
+        self.link.mode = (OFFBOARD, 0)  # recent, but from the previous handover
+        for _ in range(10):
+            self.assertAlmostEqual(self.step()[0].thrust, 0.2)
+        report = mav.MAVLink_heartbeat_message(mav.MAV_TYPE_QUADROTOR, mav.MAV_AUTOPILOT_PX4,
+                                               mav.MAV_MODE_FLAG_SAFETY_ARMED, OFFBOARD << 16, 0, 3)
+        self.link.heartbeat(report, self.now)
+        ramp = [self.step()[0].thrust for _ in range(65)]
+        self.assertAlmostEqual(ramp[14], 0.50)
+        self.assertAlmostEqual(ramp[-1], 1.00)
+        self.assertLessEqual(max(ramp), 1.0)
+        reports = [line for line in self.lines if line.startswith("Stand first second")]
+        self.assertEqual(len(reports), 1)
+        self.assertIn("Offboard report after 200 ms", reports[0])
+        self.assertIn("roll 0.0° pitch 0.0°", reports[0])
+        self.assertAlmostEqual(self.step(1000)[0].thrust, 0.2)
+
+    def test_boost_eases_before_crossing_and_resets_on_loss(self):
+        self.camera.goal = (math.radians(8), math.radians(-8))
+        for _ in range(10):
+            self.step()
+        boost = self.link.boost[0]
+        self.assertGreater(boost, 0)
+        self.link.roll, self.link.pitch = math.radians(7), math.radians(-7)
+        self.step()  # closing quickly, still a degree short on both axes
+        self.assertGreater(self.link.boost[0], 0)
+        self.assertLess(self.link.boost[0], boost)
+        self.assertAlmostEqual(self.link.boost[0], -self.link.boost[1])
+        self.camera.goal = None
+        self.step()
+        self.assertEqual(self.link.boost, (0.0, 0.0))
+        self.assertIsNone(self.link.last_short)
+
+    def test_stand_levels_from_the_boosted_command_as_soon_as_tracking_is_uncertain(self):
+        self.link.mode = (OFFBOARD, 0)
+        self.camera.goal = (math.radians(15), math.radians(-10))
+        for _ in range(24):
+            self.step()
+        before = self.link.command()
+        self.assertGreater(self.link.boost[0], ch8_takeover.TILT_RATE * ch8_takeover.SETPOINT_PERIOD)
+        self.camera.confirmed = False  # the tracker keeps returning a held point for flight
+        self.assertIsNotNone(self.camera.steering())
+        limit = ch8_takeover.TILT_RATE * ch8_takeover.SETPOINT_PERIOD
+        for _ in range(9):
+            self.step()
+            self.assertTrue(self.camera.drone["stand_levelling"])
+            self.assertEqual(self.link.boost, (0.0, 0.0))
+            self.assertIsNone(self.link.last_short)
+            after = self.link.command()
+            for old, new in zip(before, after):
+                self.assertAlmostEqual(abs(new), max(0.0, abs(old) - limit))
+                self.assertGreaterEqual(new * old, 0)
+            before = after
+        self.assertEqual(self.link.command(), (0.0, 0.0))
+        self.camera.confirmed = True
+        self.step()
+        self.assertNotIn("stand_levelling", self.camera.drone)
+        self.assertAlmostEqual(self.link.command()[0], limit)
+
+    def test_stand_releases_full_thrust_on_uncertainty_and_settles_to_base(self):
+        self.camera.goal = (0.0, 0.0)
+        self.link.mode = (OFFBOARD, 0)
+        for _ in range(65):
+            self.link.heartbeat_time = self.now
+            self.step()
+        self.assertAlmostEqual(self.link.thrust, 1.0)
+        self.camera.confirmed = False  # even if lock_error still sees a centred point
+        self.assertAlmostEqual(self.step()[0].thrust, 1 - ch8_takeover.CENTRE_FALL * ch8_takeover.SETPOINT_PERIOD)
+        for _ in range(30):
+            self.step()
+        self.assertAlmostEqual(self.link.thrust, self.link.stand_thrust)
 
 
 class TakeoverTests(unittest.IsolatedAsyncioTestCase):
@@ -462,6 +581,18 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(2.0)
         roll, _, _ = self.setpoint_euler()
         self.assertAlmostEqual(math.degrees(roll), 8, places=1)
+
+    async def test_flight_keeps_its_existing_brief_hold_on_an_uncertain_match(self):
+        camera = FakeCamera()
+        await self.flying(camera)
+        camera.goal = (math.radians(5), 0.0)
+        self.fc.switch_ch8(2000)
+        await self.until(lambda: camera.drone and camera.drone.get("target") == [5.0, 0.0])
+        camera.confirmed = False
+        await asyncio.sleep(0.1)
+        self.assertAlmostEqual(self.setpoint_euler()[0], camera.goal[0], places=5)
+        self.assertNotIn("stand_levelling", camera.drone)
+        self.assertEqual(self.fc.mode_requests, [])
 
     async def test_the_look_ahead_is_capped_for_a_fast_object(self):
         camera = FakeCamera()

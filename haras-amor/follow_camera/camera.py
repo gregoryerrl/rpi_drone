@@ -1,18 +1,21 @@
 """Aircraft camera with a centre box for the CH8 handover in ch8_takeover.py.
 
-CH8 low leaves the camera unlocked. Moving CH8 from low to the middle locks the object inside
+With the stand disarmed, a separate visual preview selects a distinct patch anywhere touching
+the box. Its rectangle is never sent to the controller. In the regular tracker, CH8 low
+leaves the camera unlocked. Moving CH8 from low to the middle locks the object inside
 the centre box with the tracker in object_lock.py. CH8 high keeps the lock, and while the Pi has
 the motors, ch8_takeover.py tilts the drone (roll and pitch) to keep the object in the middle.
 The camera keeps a short history of the drone's roll and pitch and looks up the attitude at the
 middle of each frame's exposure. The exact rotation geometry predicts where the drone's own
 turning moves the object, so tilting does not lose the lock. The same geometry turns the object's
-place in the picture into the attitude that centres it, at any tilt. A brief uncertain match holds
-the last target. A radio or camera interruption unlocks it; lower CH8 and move it to the middle to
-lock again. The camera website, with the live view and the camera, lock, CH8 and drone status, is
-served on port 8004.
+place in the picture into the attitude that centres it, at any tilt. On an uncertain match,
+the stand levels while flight can briefly hold the last target. A radio or camera interruption
+unlocks it. Lower CH8 and move it to the middle to lock again. The camera website on port 8004
+shows the live view and the camera, lock, CH8 and drone status.
 """
 import bisect
 from collections import deque
+from functools import partial
 import json
 import math
 from pathlib import Path
@@ -22,17 +25,21 @@ import time
 import cv2
 import numpy as np
 
+from follow_camera.box_preview import BoxPreview
 from follow_camera.object_lock import HOLD_S, Checker, ObjectLock
 from rc_camera.research import CENTER, MAX_GAP, SIZE
 
 HERE = Path(__file__).resolve().parent
 BOX = 64                     # centre box side in image pixels
 FRAME_RATE = 60              # the global-shutter sensor's top rate: least delay and motion blur
-EXPOSURE_RANGE_US = (4000, 16000)  # the shutter stays short, so a fast object stays sharp, and only
-                             # opens longer once the sensor's gain can no longer make up for the dark
+EXPOSURE_EV = -2.0           # aim two stops below the default to preserve detail in bright scenes
+EXPOSURE_RANGE_US = (30, 16000)  # the camera driver may specify a higher minimum
+TRACKING_EXPOSURE_US = 2000  # start at 2 ms and lengthen only if gain runs high
+DAYLIGHT_GAIN = 1.5          # near minimum gain, the shutter must shorten to avoid clipping
 GAIN_HIGH, GAIN_LOW = 12.0, 5.0  # open the shutter above this gain, shorten it below that one
 EXPOSURE_STEP = 1.25         # change per step, small enough for the automatic gain to hide
 EXPOSURE_EVERY = 15          # frames between steps, so the gain has settled
+SKY_EVERY = 5                # react faster when the camera swings into or out of bright sky
 TIMING_SMOOTHING = 0.05      # weight of each new frame in the processing and delay averages
 LOW, SWITCH_ON = 1250, 1750  # CH8 thresholds shared with ch8_takeover.py
 ATTITUDE_AGE = 0.25          # s; older roll and pitch count as unknown (treated as level)
@@ -60,39 +67,67 @@ MESSAGES = {
 }
 
 
-def next_exposure(exposure, gain):
-    """The next shutter time in microseconds for this gain: brighter in the dark, sharper in light."""
+def washed_out(image):
+    """Meter the tracking crop. Ignore small highlights such as a single lamp."""
+    sample = cv2.cvtColor(image[4::8, 4::8], cv2.COLOR_BGR2GRAY)
+    return np.count_nonzero(sample >= 245) >= 0.05 * sample.size
+
+
+def next_exposure(exposure, gain, clipped=False, minimum=EXPOSURE_RANGE_US[0]):
+    """Shorten the shutter in daylight and return to the normal range as the scene darkens."""
+    if clipped or gain < DAYLIGHT_GAIN:
+        return max(minimum, exposure // 2)
+    if exposure < TRACKING_EXPOSURE_US:
+        # Separate thresholds keep auto gain from making the shutter alternate between two steps.
+        return min(TRACKING_EXPOSURE_US, exposure * 2) if gain > GAIN_LOW else exposure
     if gain > GAIN_HIGH:
         exposure *= EXPOSURE_STEP
     elif gain < GAIN_LOW:
         exposure /= EXPOSURE_STEP
-    return int(min(max(exposure, EXPOSURE_RANGE_US[0]), EXPOSURE_RANGE_US[1]))
+    return int(min(max(exposure, TRACKING_EXPOSURE_US), EXPOSURE_RANGE_US[1]))
 
 
-def camera_frames(stop):
-    """Aircraft camera frames, each with the monotonic time of the middle of its exposure."""
-    from picamera2 import Picamera2
+def camera_frames(stop, zoom=1):
+    """Return the centre of a 16:9 capture at the tracking resolution and its mid-exposure time."""
+    from picamera2 import MappedArray, Picamera2
+    width, height = SIZE
+    capture = (width * zoom, height * zoom)
+    left, top = (capture[0] - width) // 2, (capture[1] - height) // 2
     with Picamera2() as camera:
+        exposure = TRACKING_EXPOSURE_US
+        controls = {"FrameRate": FRAME_RATE, "ExposureTimeMode": 1, "ExposureTime": exposure,
+                    "AnalogueGainMode": 0, "ExposureValue": EXPOSURE_EV}
+        if "AeConstraintMode" in camera.camera_controls:
+            controls["AeConstraintMode"] = 1  # libcamera Highlight, to protect bright clouds
         camera.configure(camera.create_video_configuration(
-            main={"size": SIZE, "format": "RGB888"},
-            controls={"FrameRate": FRAME_RATE, "ExposureTimeMode": 1, "ExposureTime": EXPOSURE_RANGE_US[0],
-                      "AnalogueGainMode": 0},
-            buffer_count=3, queue=False))
+            main={"size": capture, "format": "RGB888"},
+            controls=controls, buffer_count=3, queue=False))
+        minimum = max(EXPOSURE_RANGE_US[0], camera.camera_controls["ExposureTime"][0])
         camera.start()
-        exposure, count = EXPOSURE_RANGE_US[0], 0
+        count = 0
         while not stop.is_set():
             request = camera.wait(camera.capture_request(wait=False), timeout=2)
             try:
-                image = request.make_array("main")
+                # Copy only the centre pixels before releasing the sensor buffer. At 2× this
+                # preserves detail that would be lost if the full frame were reduced to 640×360.
+                with MappedArray(request, "main", write=False) as frame:
+                    if frame.array.shape[:2] != capture[::-1]:
+                        raise RuntimeError(f"Expected a {capture[0]}×{capture[1]} camera frame")
+                    image = frame.array[top:top + height, left:left + width].copy()
                 metadata = request.get_metadata()
             finally:
                 request.release()
             count += 1
-            if count % EXPOSURE_EVERY == 0:
-                wanted = next_exposure(exposure, metadata.get("AnalogueGain", GAIN_LOW))
-                if wanted != exposure:
-                    exposure = wanted
-                    camera.set_controls({"ExposureTime": exposure})
+            if count % SKY_EVERY == 0:
+                gain = metadata.get("AnalogueGain", GAIN_LOW)
+                clipped = washed_out(image)
+                back_in_shade = exposure < TRACKING_EXPOSURE_US and gain > GAIN_HIGH
+                if clipped or back_in_shade or count >= EXPOSURE_EVERY:
+                    count = 0
+                    wanted = next_exposure(exposure, gain, clipped, minimum)
+                    if wanted != exposure:
+                        exposure = wanted
+                        camera.set_controls({"ExposureTime": exposure})
             # libcamera stamps the end of this global-shutter exposure (the start of the readout:
             # the delay to here does not grow with the exposure time) on CLOCK_BOOTTIME; the
             # attitude history and the radio checks use monotonic time.
@@ -174,16 +209,25 @@ def attitude_at(history, stamp):
 
 
 class FollowCamera:
-    def __init__(self, frames=camera_frames, say=print, mount=None):
-        self.frames, self.say = frames, say
+    def __init__(self, frames=None, say=print, mount=None, zoom=1):
+        if zoom not in (1, 2):
+            raise ValueError("Camera zoom must be 1 or 2")
+        self.zoom = int(zoom)
+        self.frames = partial(camera_frames, zoom=self.zoom) if frames is None else frames
+        self.say = say
         if mount is None:
             self.mount = load_mount()
             measured = self.calibrated = not np.array_equal(self.mount, DEFAULT_MOUNT)
             say(f"Camera mount: {'measured, from ' + str(MOUNT_FILE) if measured else 'not calibrated; run calibrate_by_hand.py'}")
         else:
             self.mount, self.calibrated = np.asarray(mount, float), True
+        # Calibration is always measured at 1×. Scaling both pixel axes keeps rotation
+        # compensation, steering and the centring check in the same physical angles.
+        self.mount = self.mount * self.zoom
         self.guard = Lock()
         self.ch8 = self.drone = None
+        self.preview = None  # only while the stand reports disarmed
+        self.reset_pending = False
         self.attitudes = deque()  # (monotonic time, roll, pitch) from the flight controller
         self.origin = np.zeros(2)  # where this picture sits in the tracker's scene-fixed coordinates
         self.last_attitude = None  # (roll, pitch) when the previous frame was taken
@@ -191,9 +235,11 @@ class FollowCamera:
         self.switch = None        # CH8 position at the previous frame
         self.tracker = ObjectLock()
         self.notice = None
-        self.view = self.cached = None  # (number, image, state, stamp) of the latest frame
+        self.view = None    # (number, image, state, stamp) of the latest frame
+        self.cached = None  # JPEG keyed by frame number and current lock indication
         self.followed = None      # (offset, target, motion, stamp) of the locked object
         self.confirmed_at = None  # last neural agreement for a visible, actively tracked object
+        self.frame_high = False   # CH8 when this frame was processed
         self.last_target = None   # (target, stamp) from the previous followed frame
         self.rate = (0.0, 0.0)
         self.stamps = deque(maxlen=FRAME_RATE)
@@ -215,12 +261,25 @@ class FollowCamera:
     def radio(self, ch8):
         """The latest CH8 pulse, or None while the radio data is stale."""
         with self.guard:
+            if self.preview is not None and ch8 is None and self.ch8 is not None:
+                self._change_preview(True)
             self.ch8 = ch8
 
     def vehicle(self, drone):
         """Flight-controller status from ch8_takeover.py for the website, or None without it."""
         with self.guard:
             self.drone = drone
+            disarmed = (drone is not None and drone.get("setting") == "stand"
+                        and drone.get("armed") is False)
+            if disarmed != (self.preview is not None):
+                self._change_preview(disarmed)
+
+    def _change_preview(self, enabled):
+        """Invalidate both the display and guidance on a transition. Guard held."""
+        self.preview = BoxPreview(BOX) if enabled else None
+        self.reset_pending = True
+        self.view = self.cached = self.followed = self.confirmed_at = None
+        self.frame_high = False
 
     def attitude(self, roll, pitch, stamp=None):
         """The drone's roll and pitch in radians, measured at this monotonic time (now by default),
@@ -238,10 +297,13 @@ class FollowCamera:
             while stamp - self.attitudes[0][0] > ATTITUDE_HISTORY:
                 self.attitudes.popleft()
 
-    def _fresh(self):
+    def _fresh(self, confirmed=False):
         with self.guard:
+            now = time.monotonic()
+            if confirmed and not self._confirmed(now):
+                return None
             followed = self.followed
-        if followed is None or time.monotonic() - followed[3] > MAX_GAP:
+        if followed is None or now - followed[3] > MAX_GAP:
             return None
         return followed
 
@@ -256,12 +318,21 @@ class FollowCamera:
         followed = self._fresh()
         return None if followed is None else followed[1]
 
+    def _confirmed(self, now):
+        """A recent, measured lock with attitude at exposure. Call with the guard held."""
+        return (self.followed is not None and self.confirmed_at is not None
+                and 0 <= now - self.followed[3] <= LOCK_MAX_AGE
+                and 0 <= now - self.confirmed_at <= HOLD_S)
+
+    def steering(self, confirmed=False):
+        """Read one frame's target and motion. The stand only uses confirmed observations."""
+        followed = self._fresh(confirmed=confirmed)
+        return None if followed is None else followed[1:3]
+
     def lock_error(self, roll, pitch):
-        """Angular error for stand thrust. A held or predicted target may guide tilt only."""
+        """Angular error for stand thrust from a fresh confirmed frame processed with CH8 high."""
         with self.guard:
-            now = time.monotonic()
-            if (self.followed is None or self.confirmed_at is None
-                    or now - self.followed[3] > LOCK_MAX_AGE or now - self.confirmed_at > HOLD_S):
+            if not self.frame_high or position(self.ch8) != "high" or not self._confirmed(time.monotonic()):
                 return None
             offset, target, _, _ = self.followed
         # Require both the image and the latest attitude to agree that the object is centred.
@@ -291,7 +362,14 @@ class FollowCamera:
                          point=None, offset=None, box=BOX, fps=None, size=list(SIZE), age_ms=None)
         else:
             state = dict(self.view[2], age_ms=round((time.monotonic() - self.view[3]) * 1000))
+            if state.get("preview_only") and state["age_ms"] > MAX_GAP * 1000:
+                state.update(mode="Lost", preview_rect=None, message="Preview stalled. Waiting for video.")
+            if self.drone and self.drone.get("stand_levelling") and state["mode"] in ("Following", "Holding"):
+                state.update(mode="Holding", offset=None,
+                             message="Lock uncertain. The stand is levelling until the object is confirmed again.")
         state["drone"] = self.drone
+        state["zoom"] = self.zoom
+        state["exposure_ev"] = EXPOSURE_EV
         return state
 
     def state(self):
@@ -316,6 +394,8 @@ class FollowCamera:
                 self.unlock(None)
                 self.stamps.clear()
                 with self.guard:
+                    if self.preview is not None:
+                        self._change_preview(True)
                     self.error, self.view, self.followed = f"Camera unavailable: {exc}", None, None
                 self.announce("Camera off")
                 self.stop.wait(2)
@@ -329,7 +409,17 @@ class FollowCamera:
     def process(self, image, stamp, previous):
         started = time.perf_counter()
         with self.guard:
-            ch8, history = self.ch8, list(self.attitudes)
+            ch8, history, preview = self.ch8, list(self.attitudes), self.preview
+            reset, self.reset_pending = self.reset_pending, False
+        if reset:
+            self.unlock(None)
+            self.switch = self.last_seen = self.last_attitude = self.last_target = None
+        if preview is not None:
+            mode, message, rect = preview.frame(image, position(ch8), stamp)
+            state = dict(mode=mode, message=message, ch8=ch8, point=None, offset=None,
+                         preview_only=True, preview_rect=rect)
+            self._publish(image, stamp, started, state, preview=preview)
+            return
         attitude = attitude_at(history, stamp)  # when this frame was taken, not now
         # Tracker coordinates stay fixed to the scene: move each picture's origin by how far the
         # drone's own turning since the previous frame moved the tracked point, so tilting does
@@ -377,25 +467,32 @@ class FollowCamera:
         message = self.notice or MESSAGES[mode]
         if mode == "Unlocked" and switch in ("middle", "high") and not self.notice:
             message = "Lower CH8, then move it to the middle to lock the object in the box."
+        state = dict(mode=mode, message=message, ch8=ch8,
+                     point=seen.tolist() if shown else None, offset=offset and list(offset))
+        self._publish(image, stamp, started, state,
+                      followed=(offset, target, motion, stamp) if followed else held,
+                      frame_high=switch == "high",
+                      confirmed_at=tracker.agreed if followed and tracker.sure and attitude is not None else None)
+
+    def _publish(self, image, stamp, started, state, *, preview=None, followed=None,
+                 frame_high=False, confirmed_at=None):
         self.stamps.append(stamp)
         span = self.stamps[-1] - self.stamps[0]
-        state = dict(mode=mode, message=message, ch8=ch8,
-                     point=seen.tolist() if shown else None, offset=offset and list(offset), box=BOX,
-                     fps=round((len(self.stamps) - 1) / span, 1) if span > 0 else None,
-                     size=list(SIZE))
+        state.update(box=BOX, size=list(SIZE),
+                     fps=round((len(self.stamps) - 1) / span, 1) if span > 0 else None)
         # How long this frame took here, and how old its result is (from mid-exposure) when ready.
         k = TIMING_SMOOTHING
         self.proc_ms += k * ((time.perf_counter() - started) * 1000 - self.proc_ms)
         self.delay_ms += k * ((time.monotonic() - stamp) * 1000 - self.delay_ms)
         state.update(proc_ms=round(self.proc_ms, 1), delay_ms=round(self.delay_ms))
         with self.guard:
+            if self.reset_pending or preview is not self.preview:
+                return  # vehicle state changed while processing this frame
             self.number += 1
             self.error = None
             self.view = (self.number, image, state, stamp)
-            self.followed = (offset, target, motion, stamp) if followed else held
-            self.confirmed_at = (tracker.agreed if followed and switch == "high" and tracker.sure
-                                 and attitude is not None else None)
-        self.announce(mode)
+            self.followed, self.frame_high, self.confirmed_at = followed, frame_high, confirmed_at
+        self.announce(("Disarmed preview · " if preview is not None else "") + state["mode"])
 
     def announce(self, mode):
         if mode != self.mode:
@@ -407,21 +504,25 @@ class FollowCamera:
         with self.guard:
             if self.view is None:
                 return None
-            number, image, state, _ = self.view
-            if self.cached is None or self.cached[0] != number:
+            number, image, _, _ = self.view
+            state = self._live()
+            key = (number, state["mode"])  # a stalled frame may become uncertain while on screen
+            if self.cached is None or self.cached[0] != key:
                 picture = image.copy()
                 x, y, r = int(CENTER[0]), int(CENTER[1]), BOX // 2
                 cv2.rectangle(picture, (x - r, y - r), (x + r, y + r), (235, 235, 235), 1)
-                if state["point"] is not None:
+                colour = (90, 230, 120) if state["mode"] in ("Locked", "Following") else (40, 180, 255)
+                if state.get("preview_rect") is not None:
+                    px, py, width, height = state["preview_rect"]
+                    cv2.rectangle(picture, (px - 2, py - 2), (px + width + 1, py + height + 1), colour, 2)
+                elif state["point"] is not None:
                     px, py = (round(v) for v in state["point"])
-                    green = state["mode"] in ("Locked", "Following")
-                    cv2.rectangle(picture, (px - r, py - r), (px + r, py + r),
-                                  (90, 230, 120) if green else (40, 180, 255), 2)
+                    cv2.rectangle(picture, (px - r, py - r), (px + r, py + r), colour, 2)
                 ok, data = cv2.imencode(".jpg", picture, [cv2.IMWRITE_JPEG_QUALITY, 78])
                 if not ok:
                     raise RuntimeError("JPEG encoding failed")
-                self.cached = (number, data.tobytes())
-            return self.cached[1], self._live()
+                self.cached = (key, data.tobytes())
+            return self.cached[1], state
 
 
 def app(camera):

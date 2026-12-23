@@ -7,7 +7,8 @@ gives them straight back to you, even if the Pi hangs. CH6 still kills the motor
 
 Two settings decide the thrust:
   stand (default)   for a restrained frame. Without a lock, collective thrust settles to
-                    20% (--thrust) at level. By default it rises with lean up to 50%
+                    20% (--thrust) at level. An uncertain or stale match starts a return to
+                    level on the next setpoint. By default thrust rises with lean up to 50%
                     (--max-thrust). The boot service adds --centre-thrust 100. With a
                     confirmed lock it uses 50% for steering and ramps toward 100% within
                     3 degrees of centre. PX4 mixes the four motor outputs for attitude
@@ -98,7 +99,8 @@ MAX_LEAD = math.radians(10)    # the look-ahead never adds more than this to the
 # asked for. The Pi measures that shortfall and slowly asks for more on top, only while the wanted
 # lean is changing slowly (a fast-moving lean is just the drone's normal lag).
 BOOST_RATE = 2.0               # 1/s: extra lean added per second per degree still missing
-BOOST_BLEED = 10.0             # 1/s: how fast the boost goes once the drone is past the lean it helped to reach
+BOOST_BLEED = 10.0             # 1/s: how fast to release the boost near a crossing
+BOOST_LOOKAHEAD = 0.08         # s: ease off extra lean as the stand closes the remaining gap
 MAX_BOOST = math.radians(20)   # the boost never adds more than this
 BOOST_STILL = math.radians(30)  # rad/s: the boost only builds while the wanted lean moves slower
 # Flight setting: height hold, as an upward acceleration turned into thrust around hover.
@@ -130,6 +132,15 @@ def mode_name(mode):
 
 def clamp(value, low, high):
     return max(low, min(high, value))
+
+
+def next_boost(boost, error, projected, still):
+    """Release extra lean before crossing the target, without slowing a stand still far short."""
+    if boost * error < 0 or boost * projected < 0:
+        return boost * (1 - BOOST_BLEED * SETPOINT_PERIOD)
+    if not still or error * projected <= 0:
+        return boost
+    return clamp(boost + BOOST_RATE * error * SETPOINT_PERIOD, -MAX_BOOST, MAX_BOOST)
 
 
 def quaternion(roll, pitch, yaw):
@@ -182,12 +193,11 @@ class Takeover:
         self.places, self.pending = None, (None, 0)  # confirmed switch positions; new ones and their count
         self.ch6_home = None      # CH6 position when the Pi began offering; moving it withdraws the Pi
         self.altitude = self.arm_altitude = self.outputs = None
-        self.roll = self.pitch = self.yaw = self.held_yaw = None
+        self.roll = self.pitch = self.yaw = None
         self.z = self.vz = self.px4_thrust = self.landed_state = None
         self.wash = 0.0           # recent thrust, for the barometer's error in the props' air
-        self.tilt = (0.0, 0.0)    # roll and pitch the Pi wants the drone to reach while it has the motors
-        self.boost = (0.0, 0.0)   # stand setting: extra lean making up what the jig holds back
-        self.hold_z = self.hover = None  # flight setting: height (PX4 z, down) and hover thrust
+        self.hover = None  # hover thrust for the flight setting
+        self.reset_follow()
         self.thrust = thrust
         self.waiting = None       # why the Pi is not offering control, as last reported
         self.next_setpoint = self.next_report = 0.0
@@ -251,6 +261,8 @@ class Takeover:
             self.say("PX4 disarmed.")
         if self.mode is not None and mode != self.mode:
             self.say(f"PX4 mode: {mode_name(mode)}")
+        if self.peak_gap is not None and self.offboard_delay is None and mode[0] == OFFBOARD:
+            self.offboard_delay = now - self.stand_started
         if armed and mode[0] != OFFBOARD:
             self.manual_mode = mode
         self.armed, self.mode, self.heartbeat_time = armed, mode, now
@@ -351,21 +363,34 @@ class Takeover:
             self.release(problem)
         if self.offering and now >= self.next_setpoint:
             self.next_setpoint = now + SETPOINT_PERIOD
+            request_mode = False
             # Follow the drone's heading until CH8 hands over, then hold that heading. While the
             # Pi has the motors it tilts toward the camera's locked object, or back to level.
             if self.ch8 <= SWITCH_ON:
-                self.held_yaw, self.tilt, self.hold_z, self.boost = None, (0.0, 0.0), None, (0.0, 0.0)
+                self.reset_follow()
             elif self.held_yaw is None:
                 self.held_yaw = self.yaw
                 if self.flight:  # start from your height and thrust: no jump at the handover
                     self.hold_z, self.hover = self.z, clamp(self.px4_thrust, *THRUST_RANGE)
+                else:
+                    self.stand_started = now
+                    self.peak_gap = (0.0, 0.0)
+                    self.follow(now)
+                    request_mode = self.centre_thrust is not None and self.camera is not None
             else:
-                self.follow()
+                self.follow(now)
             self.thrust = self.lift() if self.flight else self.stand_lift()
             yaw = self.yaw if self.held_yaw is None else self.held_yaw
+            command = self.command()
             self.wire.set_attitude_target_send(int(now * 1000) & 0xFFFFFFFF, self.system, 1,
-                                               RATES_IGNORED, quaternion(*self.command(), yaw),
+                                               RATES_IGNORED, quaternion(*command, yaw),
                                                0, 0, 0, self.thrust)
+            if request_mode:
+                # Ask once, after sending the first command. Only a heartbeat can confirm Offboard.
+                self.wire.command_long_send(self.system, 1, mav.MAV_CMD_REQUEST_MESSAGE, 0,
+                                            mav.MAVLINK_MSG_ID_HEARTBEAT, 0, 0, 0, 0, 0, 0)
+            if self.peak_gap is not None:
+                self.record_handover(now, command)
         if self.camera is not None:  # after this step's decisions, so the website matches them
             self.camera.vehicle(self.vehicle(now))
         if self.armed and now >= self.next_report:
@@ -405,8 +430,10 @@ class Takeover:
         need = min(1.0, max(lean / FULL_THRUST_LEAN, behind / FULL_THRUST_BEHIND))
         goal = self.stand_thrust + (self.stand_max_thrust - self.stand_thrust) * need
         rise = fall = THRUST_RATE
-        # Don't preload high thrust while PX4 is still reporting the pilot's mode.
-        if self.centre_thrust is not None and self.camera is not None and self.mode[0] == OFFBOARD:
+        # An Offboard heartbeat from a previous handover cannot authorize extra thrust.
+        if (not self.stand_levelling and self.centre_thrust is not None
+                and self.camera is not None and self.mode[0] == OFFBOARD
+                and self.stand_started is not None and self.heartbeat_time >= self.stand_started):
             miss = self.camera.lock_error(self.roll, self.pitch)
             if miss is not None:
                 # Leave PX4 room to speed up some motors and slow down others while steering.
@@ -438,34 +465,65 @@ class Takeover:
         if control == "Pi":
             status.update(target=[round(math.degrees(angle), 1) for angle in self.tilt],
                           thrust=round(self.thrust, 3))
+            if self.stand_levelling:
+                status["stand_levelling"] = True
             if self.hold_z is not None:
                 status["below_hold"] = round(self.z - self.hold_z, 2)
         return status
 
-    def follow(self):
+    def reset_follow(self):
+        """Start each handover without carrying a correction or mode report over from the last."""
+        self.held_yaw = self.hold_z = None
+        self.stand_started = self.offboard_delay = self.peak_gap = None
+        self.stand_levelling = False
+        self.last_short = None  # time and shortfall on each axis for the closing rate
+        self.tilt = self.boost = (0.0, 0.0)
+
+    def record_handover(self, now, command):
+        """One log line per stand handover. Compare the sent angles, including boost, to attitude."""
+        if now - self.stand_started < 1.0:
+            self.peak_gap = (max(self.peak_gap[0], abs(command[0] - self.roll)),
+                             max(self.peak_gap[1], abs(command[1] - self.pitch)))
+            return
+        delay = "unconfirmed" if self.offboard_delay is None else f"after {self.offboard_delay * 1000:.0f} ms"
+        roll, pitch = map(math.degrees, self.peak_gap)
+        self.say(f"Stand first second: Offboard report {delay}, peak command error "
+                 f"roll {roll:.1f}° pitch {pitch:.1f}°.")
+        self.peak_gap = None
+
+    def follow(self, now):
         # Aim at the attitude that centres the locked object, damped by how fast its angle is
         # changing, or at level without one. Never past the tilt limit, changing at most TILT_RATE.
-        target = self.camera.target() if self.camera is not None else None
-        if target is None:
+        # The stand levels on the first uncertain frame. Flight keeps its existing brief hold.
+        steering = self.camera.steering(confirmed=not self.flight) if self.camera is not None else None
+        self.stand_levelling = not self.flight and steering is None
+        if steering is None:
             goal = (0.0, 0.0)
         else:
-            motion = self.camera.motion() or (0.0, 0.0)
+            target, motion = steering
             lead = FOLLOW_DAMPING if self.flight else STAND_LEAD
             goal = tuple(angle + clamp(lead * rate, -MAX_LEAD, MAX_LEAD) for angle, rate in zip(target, motion))
         scale = min(1.0, self.max_tilt / max(math.hypot(*goal), 1e-9))
         step = TILT_RATE * SETPOINT_PERIOD
-        before = self.tilt
-        self.tilt = tuple(now + max(-step, min(step, aim * scale - now))
-                          for now, aim in zip(self.tilt, goal))
-        if not self.lean_boost or target is None or self.roll is None:
+        # On loss, start from the last command including boost. Clearing a large boost must
+        # not make the first step toward level exceed the normal per-axis rate limit.
+        before = self.command() if self.stand_levelling else self.tilt
+        self.tilt = tuple(angle + clamp(aim * scale - angle, -step, step)
+                          for angle, aim in zip(before, goal))
+        if not self.lean_boost or steering is None or self.roll is None:
             self.boost = (0.0, 0.0)  # nothing to follow: no correction to carry
+            self.last_short = None
             return
         still = math.hypot(*(a - b for a, b in zip(self.tilt, before))) < BOOST_STILL * SETPOINT_PERIOD
         short = (self.tilt[0] - self.roll, self.tilt[1] - self.pitch)
-        self.boost = tuple(
-            b * (1 - BOOST_BLEED * SETPOINT_PERIOD) if b * s < 0  # past the wanted lean: stop pushing
-            else clamp(b + BOOST_RATE * s * SETPOINT_PERIOD, -MAX_BOOST, MAX_BOOST) if still else b
-            for b, s in zip(self.boost, short))
+        projected = short
+        if self.last_short is not None:
+            stamp, previous = self.last_short
+            dt = now - stamp
+            if 0 < dt <= BOOST_LOOKAHEAD:
+                projected = tuple(s + (s - p) * BOOST_LOOKAHEAD / dt for s, p in zip(short, previous))
+        self.last_short = (now, short)
+        self.boost = tuple(next_boost(b, s, p, still) for b, s, p in zip(self.boost, short, projected))
 
     def command(self):
         """The roll and pitch sent to PX4: the wanted lean plus the boost, within the tilt limit."""
@@ -475,7 +533,7 @@ class Takeover:
 
     def release(self, reason):
         self.offering = self.ch8_low_seen = False
-        self.held_yaw, self.tilt, self.hold_z, self.boost = None, (0.0, 0.0), None, (0.0, 0.0)
+        self.reset_follow()
         # PX4 enters Offboard on the CH8 edge, before its 1 Hz heartbeat can say so.
         offboard = (self.mode and self.mode[0] == OFFBOARD) or (self.ch8 or 0) > SWITCH_ON
         # Moving CH6 between low and middle selects your own flight mode, which PX4 has already applied.
@@ -581,6 +639,9 @@ def main():
     parser.add_argument("--flight", action="store_true",
                         help="hold height for real flight instead of the stand's fixed thrust")
     parser.add_argument("--no-camera", action="store_true", help="leave the camera free")
+    parser.add_argument("--zoom", type=int, choices=(1, 2), default=1,
+                        help="software zoom for the tracker and preview: 1 for the original view, "
+                             "2 for one step closer (centre crop)")
     parser.add_argument("--port", type=int, default=8004, help="camera preview port")
     args = parser.parse_args()
     if (args.thrust is not None or args.max_thrust is not None) and args.flight:
@@ -604,10 +665,10 @@ def main():
     if not args.no_camera:
         try:
             from follow_camera.camera import FollowCamera, serve
-            camera = FollowCamera(say=say)
+            camera = FollowCamera(say=say, zoom=args.zoom)
             camera.start()
             web = serve(camera, port=args.port)
-            say(f"Follow camera preview on port {args.port}.")
+            say(f"Follow camera preview on port {args.port} at {args.zoom}× software zoom.")
         except Exception as exc:  # The handover still works without the camera or its page.
             say(f"Follow camera {'preview' if camera else 'off'}: {exc}")
     try:
